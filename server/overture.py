@@ -239,6 +239,12 @@ LAYERS = {
                      cols=f"subtype, class, {_NAME}, {_SRC}, level, surface, elevation, {_TAGS}",
                      text=("subtype", "class", "name", "src_dataset", "src_record", "surface", "tags"),
                      float=("level", "elevation")),
+    # mapped summits (OSM natural=peak / volcano with their ele), the heights summits.py puts back on the elevation
+    # tiles where the radar model lost a spire; points at their bbox centres, no geometry read
+    "summits": dict(theme="base", type="land", clip=False, geometry=False,
+                    cols=f"class, {_NAME}, elevation",
+                    text=("class", "name"), float=("elevation",),
+                    where="class IN ('peak', 'volcano') AND elevation IS NOT NULL"),
     "infrastructure": dict(theme="base", type="infrastructure", clip=False,
                            cols=f"subtype, class, {_NAME}, {_SRC}, level, height, surface, {_TAGS}",
                            text=("subtype", "class", "name", "src_dataset", "src_record", "surface", "tags"),
