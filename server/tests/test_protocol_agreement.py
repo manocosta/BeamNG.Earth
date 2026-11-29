@@ -55,6 +55,7 @@ import time
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 from PIL import Image
@@ -156,6 +157,9 @@ MOD_TO_SERVER = {
     # the settings page's Max RAM for BeamNG.Earth (memwatch.py): the limit (GB, 0 Auto) when the player changed it, or
     # nothing (fresh numbers); always answered with a 'memory'
     "memory": {"limitGb": F(NUM, OPT)},
+    # the settings page's VR draw distance (vrdistance.py; km, 0: the game's own 10 km back): on a change, and after a
+    # hello while one is set; always answered with a 'vr_draw'
+    "vr_draw": {"km": F(NUM)},
     # 2026-11-15: the settings page's "Restart world server" (srvrestart.lua; server srvrestart.py): the server stops
     # cleanly and its launcher starts it again; always answered with a 'server_restart'. key: the capability the server
     # wrote in the game's temp/beamngEarth folder (srvrestart.write_key; core.restartKey)
@@ -495,6 +499,8 @@ SERVER_TO_MOD = {
                "tooLow": F(bool)},    # (over Max RAM for minutes: memwatch.too_low, the settings line says so)
     # the answer to 'server_restart': ok, the server stops now and is started again; else why not (error)
     "server_restart": {"ok": F(bool), "error": F(str, OPT)},
+    # the answer to 'vr_draw': whether the distance is in force, the km asked, the places patched, the line shown
+    "vr_draw": {"ok": F(bool), "km": F(NUM), "sites": F(int), "message": F(str)},
     "cache": {"v": F(int), "usedBytes": F(int), "capBytes": F(int), "files": F(int), "ready": F(bool),
               "managed": F(bool), "clearedBytes": F(int, OPT),
               "pinnedBytes": F(int, OPT)},     # the saved areas' files (areas.py; kept by a clear)
@@ -1189,6 +1195,12 @@ class ServerMessagesTest(test_server.ServerHarness):
         answer = until(lambda m: m["type"] == "server_restart")
         self.assertFalse(answer["ok"])
         self.assertIn("not started by the BeamNG.Earth app", answer["error"])
+        # the page's VR draw distance (vrdistance.py): never the real game from a test, its answer's fields
+        import vrdistance
+        with mock.patch.object(vrdistance, "apply", return_value={"ok": True, "sites": 3, "message": "VR 40 km"}):
+            c.send({"type": "vr_draw", "km": 40})
+            answer = until(lambda m: m["type"] == "vr_draw")
+        self.assertEqual((answer["ok"], answer["km"], answer["sites"]), (True, 40.0, 3))
         c.send({"type": "app_path"})                    # the page's cache folder and BeamMP launcher (no choice made)
         self.assertTrue(until(lambda m: m["type"] == "app_paths")["cacheDir"])
         # (shared world building, commented out 2026-10-27)

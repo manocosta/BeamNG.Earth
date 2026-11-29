@@ -290,6 +290,7 @@ def _gauss2(a, sigma):
 class Dem:
     disk = cachemod.NONE    # the server's cache.Cache (last use per file, the size cap); set by earthd
     ground_filter = True    # surface-model areas: buildings out, deeper zooms from that ground (see above)
+    summits = None          # summits.Provider: mapped summits put back on the tiles (summits.attach; the server's)
 
     # mem_tiles: decoded float32 512² tiles kept in memory (1 MB each; 512 per docs/V1_2_DESIGN.md §4.3).
     # fetcher: the server's netfetch.Fetcher (shared rate limits); None = a Fetcher of its own.
@@ -1142,13 +1143,19 @@ class Dem:
         return _resize(mosaic, TILE) if found else None
 
     # --- the decoded mirror (MIRROR_MB) ----------------------------------------------------------
+    @staticmethod
+    def summits_version():
+        import summits as summitsmod
+        return summitsmod.VERSION
+
     def _mirror_path(self, key):
         z, x, y = key
         hk = "h" if self.hkdtm is not None and hkdtmmod.covers(z, x, y) else ""     # (made with Hong Kong's DTM)
         # (made with the opt-in Canadian lidar, the settings page's Experimental switch: BNE_LIDARBC's own files and
         # its bias, BNE_HRDEM_NEAR's whole HRDEM. Their tiles apart: off, the mirror's tiles as before)
         hk += ("b" if getattr(self, "lidarbc", None) is not None else "") + \
-            ("n" if getattr(self, "hrdem_near", HRDEM_NEAR) else "")
+            ("n" if getattr(self, "hrdem_near", HRDEM_NEAR) else "") + \
+            (f"s{self.summits_version()}" if self.summits is not None else "")     # (with the summits apart)
         return os.path.join(self.cache_dir, "decoded", f"v{DECODED_VERSION}", f"g{int(self.ground_filter)}{hk}", str(z),
                             str(x), f"{y}{'.f32z' if MIRROR_ZSTD else '.npy'}")
 
@@ -1307,7 +1314,23 @@ class Dem:
         return None
 
     def _make_tile(self, key):
-        return self._hongkong(key, self._canada(key, self._make_tile0(key)))
+        a = self._hongkong(key, self._canada(key, self._make_tile0(key)))
+        if self.summits is not None:        # (mapped summits the radar model lost: summits.py)
+            a, complete = self.summits.apply(self, key, a)
+            if not complete:
+                self._partial()
+        return a
+
+    def gate_tile(self, z, x, y):
+        """Mapterhorn's tile (z, x, y) as it is, uncorrected (summits.py's region gate; zeros for the open sea), or
+        None when it cannot be had."""
+        try:
+            data = self._download(MAPTERHORN, z, x, y)
+        except netfetch.FetchError:
+            return None
+        if data is None:
+            return np.zeros((TILE, TILE), np.float32)
+        return self._decode(MAPTERHORN, z, x, y, data)
 
     def _make_tile0(self, key):
         z, x, y = key

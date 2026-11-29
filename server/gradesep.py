@@ -381,4 +381,6 @@ def _dem(md):
     if d is None:
         import dem as demmod
         d = md.dem = demmod.Dem(os.path.join(md.cache_dir, "dem"), fetcher=md.fetcher)
+        import summits as summitsmod    # (the same ground as the server's Dem)
+        summitsmod.attach(d, md.cache_dir, md.fetcher)
     return d

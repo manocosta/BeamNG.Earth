@@ -39,6 +39,8 @@ def _font(size):
 def dem_sampler(cache_dir, fetcher, lat):
     """elev_fn(lat, lon) on the DEM at the zoom of ~2 m pixels (z15 at most): fixed for the place."""
     d = demmod.Dem(os.path.join(cache_dir, "dem"), fetcher=fetcher)
+    import summits as summitsmod        # (the same ground as the server's Dem)
+    summitsmod.attach(d, cache_dir, fetcher)
     zoom = demmod.zoom_for(lat, 2.0)
     return (lambda la, lo: d.sample(la, lo, zoom)), zoom, d
 

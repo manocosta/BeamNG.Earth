@@ -70,6 +70,8 @@ class _State:
         self.imagery = None         # (its settings, imagery.Imagery from the disk alone): far_tile's textures
         net = netfetch.Fetcher(offline=offline)
         self.dem = demmod.Dem(os.path.join(cache_dir, "dem"), fetcher=net)
+        import summits as summitsmod    # (mapped summits on the tiles: as the server's own Dem, earthd.py)
+        summitsmod.attach(self.dem, cache_dir, net)
         if _TRACE:          # (BNGE_FARTRACE: the DEM's share of a far tile's time, _far_tile)
             _orig = self.dem.tiles
 
