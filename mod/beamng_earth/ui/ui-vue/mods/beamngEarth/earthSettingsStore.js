@@ -49,6 +49,7 @@ export const settingsSchema = [
       { id: "viewDistanceMode", type: "select", default: "horizon", name: "View distance", desc: "Real horizon (the default): the land reaches the true horizon. Fixed: the view ends at the distance below (cheaper on weak hardware).",
         options: [ { label: "Real horizon", value: "horizon" }, { label: "Fixed distance", value: "fixed" } ] },
       { id: "viewDistanceKm", type: "float", min: 1, max: 1000, step: 1, default: 100, name: "Fixed view distance (km)", desc: "How far you can see with a fixed view distance.", showIf: c => c.viewDistanceMode === "fixed" },
+      { id: "vrDrawDistanceKm", type: "float", min: 0, max: 1000, step: 1, default: 0, name: "VR draw distance (km)", desc: "In VR the game draws only 10 km, so distant mountains vanish in the headset (straight ahead first). Set a distance to have the BeamNG.Earth app change that in the running game's memory (Windows; nothing on disk changes, closing the game undoes it). 0: the game's own 10 km, nothing touched. Further costs more GPU in VR. If a game update moves the code it changes nothing and says so. Do not use with the BeamNG-VRS mod, which does the same." },
     ],
   },
   {

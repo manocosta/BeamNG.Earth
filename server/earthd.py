@@ -9069,6 +9069,8 @@ class Connection:
             self.spawn(self.terrain_patch(msg))
         elif kind == "cache":
             self.on_cache(msg)
+        elif kind == "vr_draw":                 # the settings page's VR draw distance (vrdistance.py; 0: the game's)
+            self.spawn(self.vr_draw(msg))
         elif kind == "memory":                  # the settings page's Max RAM: the limit (limitGb, 0 Auto) and the usage
             if "limitGb" in msg:
                 memwatchmod.set_setting(msg.get("limitGb"))
@@ -9285,6 +9287,19 @@ class Connection:
             parts, n = res
             self.send({"type": "terrain_patch", "anchorId": aid, "key": key, "tris": n,
                        "parts": [{"path": p, "x": c[0], "y": c[1]} for p, c in parts]})
+
+    async def vr_draw(self, msg):
+        """The settings page's VR draw distance (km; 0: the game's own 10 km, put back after a patch): the running
+        game's OpenXR far distance patched in its memory (vrdistance.py, Windows), off the event loop (the first
+        patch scans the game's code, seconds); always answered with vr_draw (ok, km, sites, the message shown)."""
+        km = msg.get("km")
+        km = float(km) if isinstance(km, (int, float)) and not isinstance(km, bool) and km == km else 0.0
+        km = max(0.0, min(km, 1000.0))
+        import vrdistance
+        r = await self.loop.run_in_executor(None, vrdistance.apply, km * 1000.0 if km > 0 else None)
+        (log.info if r["ok"] else log.warning)("VR draw distance %s km: %s", f"{km:g}" if km else "game's", r["message"])
+        self.send({"type": "vr_draw", "ok": bool(r["ok"]), "km": km, "sites": int(r["sites"]),
+                   "message": str(r["message"])})
 
     async def app_path(self, msg):
         """The settings page's "Cache folder" and "BeamMP launcher" (apppaths.py, the user 2026-10-25: "Open the

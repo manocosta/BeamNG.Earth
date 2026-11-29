@@ -1313,6 +1313,8 @@ local function onMessage(msg)
     M._memoryInfo = nil
     local settings = rawget(_G, 'beamngEarth_settings')
     if settings and settings.cacheCapGb then net.send({ type = 'cache', capGb = settings.cacheCapGb() }) end
+    -- the VR draw distance, when one is set (server vrdistance.py): a restarted server or a new game session gets it
+    if settings and settings.vrDrawDistanceKm then M.vrDrawSet(settings.vrDrawDistanceKm(), true) end
     -- gas stations on, after every hello (a server started without them too; this comes before any tile request)
     net.send({ type = 'gas_stations', on = true })
     -- the highway signs' switch (settings highwaySigns): no sign tiles built while it is off
@@ -1706,6 +1708,15 @@ local function onMessage(msg)
     -- the server's answer to the settings page's "Restart world server" (srvrestart.lua; server srvrestart.py)
     M._srvrestart.answer(M._restart, st.clock, msg.ok == true, msg.error)
     if msg.ok ~= true then log('W', 'beamngEarth', 'world server restart refused: ' .. tostring(msg.error)) end
+  elseif t == 'vr_draw' then
+    -- the world server's answer to the VR draw distance (server vrdistance.py): what it did, on the screen
+    local gh = rawget(_G, 'guihooks')
+    local text = tostring(msg.message or '')
+    if gh and gh.trigger then
+      pcall(gh.trigger, 'toastrMsg', { type = msg.ok == true and 'info' or 'warning',
+        title = 'BeamNG.Earth VR draw distance', msg = text })
+    end
+    log(msg.ok == true and 'I' or 'W', 'beamngEarth', 'VR draw distance: ' .. text)
   elseif t == 'memory' then
     -- the world server's memory and its limit (server memwatch.status): the settings page's line
     M._memoryInfo = { usedMB = tonumber(msg.usedMB) or 0, limitMB = tonumber(msg.limitMB) or 0,
@@ -3666,6 +3677,22 @@ function M.memoryQuery()
   net.send({ type = 'memory' })
   return true
 end
+-- The VR draw distance (settings vrDrawDistanceKm; server vrdistance.py patches the running game): sent when it
+-- changes and after every hello while it is set; 0 is sent only to undo a distance sent before (a player who never set
+-- one never has the game touched). The server answers vr_draw (its message on the screen).
+-- (the last km sent, on M: core.lua's top level is at LuaJIT's 200 locals)
+M._vrDrawSent = 0
+function M.vrDrawSet(km, afterHello)
+  km = math.max(0, tonumber(km) or 0)
+  if not cacheReady() then return false end
+  -- after a hello: a set distance again (a new game session or a restarted server); a change: only a real one
+  local send = (afterHello and km > 0) or (not afterHello and km ~= M._vrDrawSent)
+  if not send then return false end
+  M._vrDrawSent = km
+  net.send({ type = 'vr_draw', km = km })
+  return true
+end
+
 function M.memorySetLimit(gb)
   local m = M._memoryInfo
   if not cacheReady() or not m or m.setting == gb then return false end

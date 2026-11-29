@@ -86,6 +86,9 @@ M.SCHEMA = {
     max = rebase.MAX_DISTANCE, label = 'Rebase distance (m)' },
   viewDistanceMode = { kind = 'enum', default = 'horizon', values = { 'fixed', 'horizon' }, label = 'View distance' },
   viewDistanceKm = { kind = 'number', default = 100, min = 1, max = 1000, label = 'Fixed view distance (km)' },   -- (1 km: players asked for under 20, 2026-11-14)
+  -- the headset's draw distance (the game's OpenXR views stop at 10 km whatever the view distance; the world server
+  -- patches the running game, server vrdistance.py, Windows): 0 leaves the game's own 10 km
+  vrDrawDistanceKm = { kind = 'number', default = 0, min = 0, max = 1000, label = 'VR draw distance (km, 0: the game\'s 10 km)' },
   hazeStrength = { kind = 'number', default = 0, min = 0, max = 1, label = 'Distance haze (placeholder)' },
   skyMode = { kind = 'enum', default = 'real', values = { 'real', 'manual' }, label = 'Sky' },
   clouds = { kind = 'bool', default = true, label = 'Clouds' },
@@ -209,7 +212,7 @@ M.SCHEMA = {
 }
 M.ORDER = { 'quality', 'terrainDetail', 'lodPx', 'groundPhoto', 'groundGrid', 'trees', 'treeDistance', 'buildingDistance', 'objectDetail',
   'grassDistance', 'nightLights', 'roadDetail', 'distantTraffic', 'distantTrafficWithoutTraffic', 'distantTrafficQuality', 'rebaseDistance',
-  'viewDistanceMode', 'viewDistanceKm', 'hazeStrength', 'skyMode', 'clouds',
+  'viewDistanceMode', 'viewDistanceKm', 'vrDrawDistanceKm', 'hazeStrength', 'skyMode', 'clouds',
   'weatherMode', 'realGravity', 'lowFuelPrompt', 'groundCover', 'groundCoverDensity', 'rocks', 'roads', 'highwaySigns', 'directionSigns', 'roadSigns', 'germanJunctionSigns', 'rumbleStrips', 'softDrag', 'deckGuard', 'townSigns', 'adaptiveTraffic', 'models3dmr',
   'dashboardSatellite',
   'hudVisible', 'statusBar', 'profilerMode', 'runtimeProfiler',
@@ -452,6 +455,7 @@ function M.get(key) return values[key] end
 
 -- The download cache's cap for the server: GB, 0 = unlimited.
 function M.cacheCapGb() return math.max(0, tonumber(values.cacheCapGb) or 0) end
+function M.vrDrawDistanceKm() return math.max(0, math.min(1000, tonumber(values.vrDrawDistanceKm) or 0)) end
 -- The world server's memory limit in GB (0: Auto)
 function M.maxRamGb() return math.max(0, tonumber(values.maxRamGb) or 0) end
 
@@ -671,6 +675,10 @@ M.APPLY = {
   maxRamGb = function()
     local core = ext('beamngEarth_core')
     if core and core.memorySetLimit then core.memorySetLimit(M.maxRamGb()) end
+  end,
+  vrDrawDistanceKm = function()
+    local core = ext('beamngEarth_core')
+    if core and core.vrDrawSet then core.vrDrawSet(M.vrDrawDistanceKm()) end
   end,
   devOutlineKm = function(v)
     local dev = ext('beamngEarth_dev')
