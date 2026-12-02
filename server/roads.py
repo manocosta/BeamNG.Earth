@@ -3513,6 +3513,133 @@ def _rule_cols(table, n):
     return has, val
 
 
+# A mapped width on a town street that no carriageway of its class reaches is the street's whole right of way (property
+# line to property line, the sidewalks in it), as mappers in Argentina tag it: General Justo José de Urquiza in
+# Acassuso (Buenos Aires) has width=15 + sidewalk=both on some of its blocks and width=20 on one, and was drawn 15 and
+# 20 m of asphalt with sidewalks on top, over the front of the houses built at the property line (the machine-learned
+# footprints left out by the road clearance: the user, 2026-12-01, "buildings not showing ... that block in general").
+# Over ROW_MIN_M (two lanes and parking on both sides stay under it) without a mapped lane count, such a width is split
+# as a measured right of way is (roadwidth.split: 15 m -> 9.0 m of carriageway, 3.0 m sidewalks).
+ROW_CLASSES = ("residential", "living_street", "unclassified", "service")
+ROW_MIN_M = 11.0
+# ... and with a mapped lane count, over its lanes this wide and parking both sides (Cuyo, next to Urquiza: lanes=1
+# with width=15 and 20, its town sign's spot 0.1 m from its centre line in 20 m of asphalt)
+ROW_LANE_M = 3.75
+ROW_PARKING_M = 5.0
+
+
+# A block of a street without a mapped width takes the mapped width of the same street next to it: Intendente Alfaro
+# (Acassuso) has width=10 on its blocks but two, and those two were drawn at the class's 7.7 m, 2.3 m narrower than the
+# street round them (the user, 2026-12-01: "this street appears a lot narrower than in reality ... between Santa Fe and
+# Albarellos"). Along the street means connected end to end with the same name, class and one-way sense, within
+# CONTINUE_M of it; with a mapped width each way the narrower one is taken. Town streets only (ROW_CLASSES).
+CONTINUE_M = 300.0
+CONTINUE_GAP_M = 60.0   # ... across a jog where it runs along another street this far (Alfaro along Manzone: ~50 m)
+
+
+def _near_end(ends, here, seen):
+    """(piece, its end) of the same street (ends: [(piece, (lon, lat))]) nearest to here within CONTINUE_GAP_M, not
+    one already walked; None if none."""
+    best = None
+    mx = 111320.0 * dmath.cos(math.radians(here[1]))
+    for j, p in ends:
+        if j in seen:
+            continue
+        d = float(dnp.hypot((p[0] - here[0]) * mx, (p[1] - here[1]) * 110574.0))
+        if d <= CONTINUE_GAP_M and (best is None or d < best[0]):
+            best = (d, j, p)
+    return None if best is None else (best[1], best[2])
+
+
+def continue_widths(feats, cls_s, osm_w, rule_w=None):
+    """osm_w (float64, NaN: unmapped; changed in place) of each road without a mapped width (nor a width rule, rule_w)
+    filled from the nearest mapped piece of the same street each way along it (see CONTINUE_M)."""
+    n = len(feats)
+    if not n or np.isnan(osm_w).all():
+        return osm_w
+    names = feats.attrs.get("name")
+    if names is None:
+        return osm_w
+    ows = feats.attrs.get("osm_oneway")
+    starts = feats.coord_off[feats.ring_off[feats.part_off[:-1]]]
+    ends = feats.coord_off[feats.ring_off[feats.part_off[:-1]] + 1] - 1      # (the first ring of the first part)
+    ok = ends > starts
+    key = [None] * n
+    for i in range(n):
+        nm = str(names[i])
+        # (town streets only, ROW_CLASSES: a motorway's unmapped piece filled from the next one changed the A61's
+        # bridge near Ahrweiler, tests/test_drivability a61_928)
+        if ok[i] and nm not in ("", "None", "nan") and cls_s[i] in ROW_CLASSES:
+            key[i] = (nm, cls_s[i], ows is not None and str(ows[i]) in ("yes", "1", "true", "-1"))
+    at = {}
+
+    def node(c):
+        return (round(float(feats.lonlat[c, 0]), 7), round(float(feats.lonlat[c, 1]), 7))
+    length = np.zeros(n)
+    for i in range(n):
+        if key[i] is None:
+            continue
+        for c in (starts[i], ends[i]):
+            at.setdefault((key[i], node(c)), []).append(i)
+        ll = feats.lonlat[starts[i]:ends[i] + 1]
+        mx = 111320.0 * dmath.cos(math.radians(float(ll[0, 1])))
+        length[i] = float(dnp.hypot(np.diff(ll[:, 0]) * mx, np.diff(ll[:, 1]) * 110574.0).sum())
+    ends_of = {}
+    for (k, p), js in at.items():
+        for j in js:
+            ends_of.setdefault(k, []).append((j, p))
+    mapped = ~np.isnan(osm_w) | (np.zeros(n, bool) if rule_w is None else ~np.isnan(rule_w))
+    fill = {}
+    for i in range(n):
+        if key[i] is None or mapped[i]:
+            continue
+        found = []
+        for c0 in (starts[i], ends[i]):         # each way along the street
+            prev, here, run, seen = i, node(c0), 0.0, {i}
+            while True:
+                nxt = [j for j in at.get((key[i], here), ()) if j != prev]
+                if not nxt:                     # (a jog along another street: the same street's next end near)
+                    hop = _near_end(ends_of[key[i]], here, seen)
+                    if hop is not None:
+                        j, here = hop
+                        run += CONTINUE_GAP_M
+                        nxt = [j]
+                if len(nxt) != 1 or nxt[0] in seen:     # (the street ends, or forks: no guess past it)
+                    break
+                seen.add(nxt[0])
+                j = nxt[0]
+                if mapped[j]:
+                    found.append(float(osm_w[j] if not np.isnan(osm_w[j]) else rule_w[j]))
+                    break
+                run += length[j]
+                if run > CONTINUE_M or j == i:
+                    break
+                a, b = node(starts[j]), node(ends[j])
+                prev, here = j, (b if a == here else a)
+        if found:
+            fill[i] = min(found)
+    for i, w in fill.items():
+        osm_w[i] = w
+    return osm_w
+
+
+def right_of_way(cls_s, osm_lanes, *widths):
+    """The width columns (float64, NaN: none; changed in place) of the town streets in ROW_CLASSES whose width no
+    carriageway of theirs reaches (over ROW_MIN_M; with a mapped lane count, over its lanes at ROW_LANE_M and
+    ROW_PARKING_M): their carriageway out of that right of way (roadwidth.split)."""
+    import roadwidth
+    for i, c in enumerate(cls_s):
+        if c not in ROW_CLASSES:
+            continue
+        most = ROW_MIN_M if np.isnan(osm_lanes[i]) else float(osm_lanes[i]) * ROW_LANE_M + ROW_PARKING_M
+        for col in widths:
+            w = col[i]
+            if w > most:
+                got = roadwidth.split(float(w))
+                if got is not None:
+                    col[i] = got[0]
+
+
 def _osm_values(feats, name, lo, hi):
     """_osm of every feature (NaN for None)."""
     n = len(feats)
@@ -3707,7 +3834,10 @@ def _spec_inputs(feats):
             maj = t.majors(n)
             for j in np.flatnonzero(se & (maj >= 0)).tolist():
                 aisle[j] = t.value[maj[j]] in ("parking_aisle",)
-    cols = {"cls": cls, "elig": elig, "has_w": has_w, "wv": wv, "osm_w": _osm_values(feats, "width", *OSM_WIDTH_M),
+    osm_w = _osm_values(feats, "width", *OSM_WIDTH_M)
+    continue_widths(feats, cls_s, osm_w, wv)
+    right_of_way(cls_s, osm_lanes, wv, osm_w)
+    cols = {"cls": cls, "elig": elig, "has_w": has_w, "wv": wv, "osm_w": osm_w,
             "osm_lanes": osm_lanes, "osm_ms": _osm_values(feats, "maxspeed", 5.0, 200.0), "has_ow": has_ow,
             "owv": owv, "has_k": has_k, "kv": kv, "ncon": ncon, "lens": np.asarray(_lengths_all(feats), np.float64),
             "over": over, "gen": gen, "ring": ring, "radius": radius, "link": np.asarray(roadlanes.links(feats), bool),

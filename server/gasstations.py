@@ -1102,9 +1102,69 @@ def find_lanes(shop, lines):
     return Lanes(mid + n * o_mid + u * a_mid, u, n, tuple(o - o_mid for o in offs), a0 - a_mid, a1 - a_mid)
 
 
+# The roof slab and the pillars stand clear of the roads too, not only the pumps: a canopy laid over the box of a mapped
+# roof that is not a rectangle reached over Avenida Fondo de la Legua (a Puma at Thames, Boulogne: 64 % of the box roof,
+# a pillar 1.1 m into the lanes and the slab's corner over them; the user, 2026-12-02, "the gas station ... is extending
+# into the first lane"). The lanes are trimmed from the side the road is on (an island off, or the lanes shortened)
+# till the slab (ROOF_MARGIN_M round them) is ROOF_ROAD_CLEAR_M off every carriageway; nothing left: no canopy site.
+ROOF_ROAD_CLEAR_M = 0.5
+ROOF_MARGIN_M = 1.0             # the slab round the lanes (_lane_site's +2 each way)
+ROOF_FIT_STEP_M = 1.0
+ROOF_FIT_GRID_M = 1.0
+
+
+def _fit_roads(lanes, roads):
+    """(lanes trimmed so its roof is clear of roads (see ROOF_ROAD_CLEAR_M), (shift along u, shift along n) of the
+    slab's middle), or (None, (0, 0)) when no lane is left. lanes itself (and no shift) when it is clear already."""
+    if not len(roads):
+        return lanes, (0.0, 0.0)
+    c, u, n = lanes.centre, lanes.u, lanes.n
+    offsets, a0, a1 = list(lanes.offsets), float(lanes.a0), float(lanes.a1)
+    mid0 = ((a0 + a1) / 2, (offsets[0] + offsets[-1]) / 2)
+    changed = False
+    for _ in range(200):
+        # (the slab as _lane_site draws it: round the centre moved by the trimming, its size the lanes' and the margin)
+        sa, so = (a0 + a1) / 2 - mid0[0], (offsets[0] + offsets[-1]) / 2 - mid0[1]
+        ha, ho = (a1 - a0) / 2 + ROOF_MARGIN_M, (offsets[-1] - offsets[0]) / 2 + ROOF_MARGIN_M
+        lo_a, hi_a, lo_o, hi_o = sa - ha, sa + ha, so - ho, so + ho
+        ga = np.linspace(lo_a, hi_a, max(2, int(math.ceil((hi_a - lo_a) / ROOF_FIT_GRID_M)) + 1))
+        go = np.linspace(lo_o, hi_o, max(2, int(math.ceil((hi_o - lo_o) / ROOF_FIT_GRID_M)) + 1))
+        A, O = np.meshgrid(ga, go)
+        pts = c + u * A.reshape(-1, 1) + n * O.reshape(-1, 1)
+        bad = np.zeros(len(pts), bool)
+        for line, half in roads:
+            bad |= _seg_dist(pts, line[:-1], line[1:]) < half + ROOF_ROAD_CLEAR_M
+        if not bad.any():
+            break
+        changed = True
+        # the side the road is on: the one nearest the slab's points in it
+        ba, bo = A.reshape(-1)[bad].mean(), O.reshape(-1)[bad].mean()
+        side = min((("a0", ba - lo_a), ("a1", hi_a - ba), ("o0", bo - lo_o), ("o1", hi_o - bo)), key=lambda t: t[1])[0]
+        if side == "a0":
+            a0 += ROOF_FIT_STEP_M
+        elif side == "a1":
+            a1 -= ROOF_FIT_STEP_M
+        elif side == "o0":
+            offsets = offsets[1:]
+        else:
+            offsets = offsets[:-1]
+        if len(offsets) < 2 or a1 - a0 < 2 * ISLAND_END_M + 3.0:
+            return None, (0.0, 0.0)
+    else:
+        return None, (0.0, 0.0)
+    if not changed:
+        return lanes, (0.0, 0.0)
+    mid = ((a0 + a1) / 2, (offsets[0] + offsets[-1]) / 2)
+    return Lanes(c, u, n, tuple(offsets), a0, a1), (mid[0] - mid0[0], mid[1] - mid0[1])
+
+
 def _lane_site(st, lanes, others, roads, kit):
     """Islands between the lanes, a pump every PUMP_STEP_M along each (clear of roads and buildings, as every pump),
-    a pillar at each island's end and the roof slab over all the lanes."""
+    a pillar at each island's end and the roof slab over all the lanes (the lanes first trimmed so that it stands clear
+    of the roads: _fit_roads)."""
+    lanes, (shift_a, shift_o) = _fit_roads(lanes, roads)
+    if lanes is None:
+        return None
     c, u, n = lanes.centre, lanes.u, lanes.n
     yaw = _yaw(u)                               # pumps and pillars: their x along the island (fs_4; the user,
     roof_yaw = yaw - 90.0                       # 2026-10-23: "pumps are facing the wrong way"); the roof slab's y
@@ -1146,7 +1206,8 @@ def _lane_site(st, lanes, others, roads, kit):
         return None
     across = (lanes.offsets[-1] - lanes.offsets[0]) + 2.0
     along = (lanes.a1 - lanes.a0) + 2.0
-    props.append(dict(shape=_ROOF, x=float(c[0]), y=float(c[1]), dz=ROOF_DZ, yaw=roof_yaw % 360.0,
+    rc = c + u * shift_a + n * shift_o          # (the slab's middle moves with a trimmed side: _fit_roads)
+    props.append(dict(shape=_ROOF, x=float(rc[0]), y=float(rc[1]), dz=ROOF_DZ, yaw=roof_yaw % 360.0,
                       scale=[round(across / (2 * ROOF_HALF[0]), 3), round(along / (2 * ROOF_HALF[1]), 3), 1.0],
                       collide=True))
     return Site(st, props, areas, ())

@@ -1467,6 +1467,78 @@ def _stem(lines, changed, node, length):
     return None if best is None else (best[1], best[2])
 
 
+# A town boundary often runs down a street (Acassuso / San Isidro along General Pueyrredón and Cuyo, Villa Adelina
+# along the Panamericana): a road crossing it changes town at the crossing, and its signs stood on its kerb there, in
+# the middle of the street the boundary follows (the user, 2026-12-01: "city signs in the middle of the road ... at
+# Peru and Santa Fe"; measured 0.1-0.3 m from Cuyo's and Pueyrredón's centre lines). A sign whose spot is in another
+# road's carriageway (or within SIGN_CLEAR_M of its edge) moves along its own road into the town it names, CLEAR_STEP_M
+# at a time, till it is clear; no clear spot within CLEAR_SHIFT_M of the change (or before the road's end): no sign.
+SIGN_CLEAR_M = 0.5
+CLEAR_STEP_M = 2.0
+CLEAR_SHIFT_M = 40.0
+OWN_ROAD_M = 0.5                # m: a segment this near the sign's own centre line point and along it is its own road
+
+
+def _carriageways(roads):
+    """(a (n, 2), b (n, 2), half (n,)) of every road's centre line segments (build_tile's roads) and half widths."""
+    a, b, h = [], [], []
+    for _fid, spec, line, _ in roads:
+        line = np.asarray(line, np.float64)
+        if len(line) < 2 or not spec.width:
+            continue
+        a.append(line[:-1, :2])
+        b.append(line[1:, :2])
+        h.append(np.full(len(line) - 1, float(spec.width) / 2))
+    if not a:
+        return np.zeros((0, 2)), np.zeros((0, 2)), np.zeros(0)
+    return np.concatenate(a), np.concatenate(b), np.concatenate(h)
+
+
+def _in_a_road(q, base, along, obstacles):
+    """Is point q in a carriageway (obstacles: _carriageways'), or within SIGN_CLEAR_M of one, other than the road
+    whose centre line passes through base going along (unit (2,))?"""
+    a, b, h = obstacles
+    if not len(h):
+        return False
+    d = b - a
+    dd = np.maximum((d * d).sum(1), 1e-9)
+    t = np.clip(((q - a) * d).sum(1) / dd, 0.0, 1.0)
+    dist = dnp.hypot(*(a + t[:, None] * d - q).T)
+    hit = dist < h + SIGN_CLEAR_M
+    if not hit.any():
+        return False
+    # (its own road: a segment through base along the same way)
+    tb = np.clip(((base - a) * d).sum(1) / dd, 0.0, 1.0)
+    on = dnp.hypot(*(a + tb[:, None] * d - base).T) < OWN_ROAD_M
+    para = np.abs((d * along).sum(1)) / np.sqrt(dd) > 0.9
+    return bool((hit & ~(on & para)).any())
+
+
+def _clear_spot(line, s, travel, sides, width, left_hand, obstacles):
+    """The arc length at or after s (along travel) where a sign on each of sides (travel signs of _sign) stands clear
+    of the other roads' carriageways, or None (see SIGN_CLEAR_M)."""
+    L = float(furniture._arclen(line)[-1])
+    shift = 0.0
+    while shift <= CLEAR_SHIFT_M:
+        at = s + travel * shift
+        if not 0.0 <= at <= L:
+            return None
+        p, d = furniture._at(line, np.array([at]))
+        base = p[0][:2]
+        clear = True
+        for side_travel in sides:
+            f = d[0] * side_travel
+            side = np.array([f[1], -f[0]]) * (-1 if left_hand else 1)
+            q = base + side * (width / 2 + SIGN_OFF_M)
+            if _in_a_road(q, base, d[0][:2] / max(float(dnp.hypot(d[0][0], d[0][1])), 1e-9), obstacles):
+                clear = False
+                break
+        if clear:
+            return at
+        shift += CLEAR_STEP_M
+    return None
+
+
 def town_signs(roads, communes, frame, box, left_hand=False, rings=(), mapped=None, urban=None):
     """Sign rows [group, x, y, z, yaw, scale, height, rank, name, local, country, ...] (furniture's prop rows, the
     commune's name, its regional name and its country, then _sign's) of a tile box (x0, y0, x1, y1): on the roads of
@@ -1500,6 +1572,7 @@ def town_signs(roads, communes, frame, box, left_hand=False, rings=(), mapped=No
         changes, signs = mapped_signs(lines, changes, communes, frame, mapped, urban, mlines)
     judged = {}
     lines, changes = merge_junctions(lines, changes, communes, frame, judged)
+    obstacles = _carriageways(roads)
     for li, s, a, b in changes:
         spec, line = lines[li]
         if a >= 0 and b >= 0 and judged.get(li, spec.cls) not in INTERTOWN_CLASSES:
@@ -1511,10 +1584,17 @@ def town_signs(roads, communes, frame, box, left_hand=False, rings=(), mapped=No
         for travel in ways:
             # the traffic going along the line leaves a and enters b; the other way, the reverse
             leave, enter = (a, b) if travel > 0 else (b, a)
+            sides = ([travel] if enter >= 0 else []) + ([-travel] if spec.oneway and leave >= 0 else [])
+            if not sides:
+                continue
+            # (clear of the other streets: into the town entered, along the traffic's way, till it is)
+            at = _clear_spot(line, s, travel, sides, spec.width, left_hand, obstacles)
+            if at is None:
+                continue
             if enter >= 0:
-                rows += _sign(communes[enter], line, s, travel, spec.width, left_hand, main)
+                rows += _sign(communes[enter], line, at, travel, spec.width, left_hand, main)
             if spec.oneway and leave >= 0:      # (no way in on this kerb's far side to carry the exit sign)
-                rows += _sign(communes[leave], line, s, -travel, spec.width, left_hand, main)
+                rows += _sign(communes[leave], line, at, -travel, spec.width, left_hand, main)
     for li, s, c, travel in signs:      # (a mapped one: its kerb the way in's, a one-way road's too, as above)
         spec, line = mlines[li]
         rows += _sign(c, line, s, travel, spec.width, left_hand, spec.cls in MAIN_CLASSES)

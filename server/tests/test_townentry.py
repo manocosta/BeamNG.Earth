@@ -310,9 +310,27 @@ class JunctionTest(unittest.TestCase):
         """No road with the node's own side to stand on: the secondary branch keeps its pair, the residential one's goes."""
         rs = self.fork(stem=False)
         rows = signs(rs, [self.X, self.Y])
-        alone = signs([rs[0]], [self.X, self.Y])
         self.assertEqual(len(rows), 4)
-        self.assertEqual(sorted(map(tuple, rows)), sorted(map(tuple, alone)))
+        # (on the secondary branch, b1 (y = x / 5), and clear of the residential one's carriageway (y = -x / 5,
+        # 7 m): beside the fork the pair stood 2.3 m from its centre line, in its lanes, and has moved on along b1)
+        for r in rows:
+            x, y = r[1], r[2]
+            self.assertLess(abs(y - x / 5) / np.hypot(1, 0.2), 7.0 / 2 + ts.SIGN_OFF_M + 0.1)
+            self.assertGreater(abs(y + x / 5) / np.hypot(1, 0.2), 7.0 / 2 + ts.SIGN_CLEAR_M)
+
+    def test_a_boundary_down_a_street_moves_the_signs_off_it(self):
+        """The boundary runs down a north-south street (x = 6): the east-west road crossing it changes town in the
+        middle of that street, and its signs stood there (Acassuso / San Isidro along Cuyo, 2026-12-01). They move
+        along the crossing road into the town each names, clear of the street's carriageway."""
+        cross = poly_road("cross", [(-300, 0), (300, 0)], "secondary", width=9.0)
+        along = poly_road("along", [(6, -300), (6, 300)], "residential", width=10.0)
+        rows = signs([cross, along], [self.X, self.Y])
+        self.assertEqual(len(rows), 4)
+        for r in rows:
+            self.assertGreater(abs(r[1] - 6.0), 10.0 / 2 + 0.5)     # (SIGN_CLEAR_M)
+        # (each way's entry face in the town it enters: Y east of the street, X west of it)
+        entries = [r for r in rows if r[0] == ts.G_ENTRY]
+        self.assertEqual(sorted((r[8], r[1] > 6.0) for r in entries), [("X", False), ("Y", True)])
 
     def test_a_single_road_is_not_touched(self):
         rows = signs([poly_road("r", [(-300, 0), (300, 0)])], [self.X, self.Y])

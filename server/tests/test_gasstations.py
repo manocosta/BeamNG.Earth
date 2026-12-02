@@ -1640,3 +1640,45 @@ class RealSpotsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RoofClearOfRoadsTest(unittest.TestCase):
+    """The roof slab and the pillars stand clear of the roads, not only the pumps (a Puma at Thames x Avenida Fondo de
+    la Legua, Boulogne: a pillar 4.5 m and the slab 4.2 m into the avenue's lanes, 2026-12-02)."""
+
+    ST = gs.Station("st", 0.0, 0.0, "Puma", "", ("p",), True)
+
+    def lanes(self):
+        return gs.Lanes(np.array([0.0, 0.0]), np.array([1.0, 0.0]), np.array([0.0, 1.0]), (-7.0, 0.0, 7.0), -8.0, 8.0)
+
+    def pieces(self, site):
+        out = []
+        for pr in site.props:
+            p = np.array([pr["x"], pr["y"]])
+            if pr["shape"] == gs._ROOF:
+                yaw = np.radians(pr["yaw"])
+                ex, ey = np.array([np.cos(yaw), np.sin(yaw)]), np.array([-np.sin(yaw), np.cos(yaw)])
+                hx, hy = gs.ROOF_HALF[0] * pr["scale"][0], gs.ROOF_HALF[1] * pr["scale"][1]
+                out += [p + ex * sx * hx + ey * sy * hy for sx in (-1, 1) for sy in (-1, 1)]
+            else:
+                out.append(p)
+        return np.array(out)
+
+    def test_far_from_roads_unchanged(self):
+        road = [(np.array([[-50.0, 40.0], [50.0, 40.0]]), 4.0)]
+        site = gs._lane_site(self.ST, self.lanes(), [], road, gs.PUMP_KIT)
+        roof = [p for p in site.props if p["shape"] == gs._ROOF][0]
+        self.assertEqual((roof["x"], roof["y"]), (0.0, 0.0))
+        self.assertEqual(len(site.areas), len(gs._lane_site(self.ST, self.lanes(), [], [], gs.PUMP_KIT).areas))
+
+    def test_the_side_on_a_road_is_trimmed(self):
+        """An avenue along y = 12 (8 m wide): the slab reached y = 8, its edge; the island on that side goes."""
+        road = [(np.array([[-50.0, 12.0], [50.0, 12.0]]), 4.0)]
+        site = gs._lane_site(self.ST, self.lanes(), [], road, gs.PUMP_KIT)
+        self.assertIsNotNone(site)
+        self.assertLess(self.pieces(site)[:, 1].max(), 8.0 - gs.ROOF_ROAD_CLEAR_M + 1e-6)
+        self.assertTrue(site.areas)
+
+    def test_no_room_no_canopy_site(self):
+        road = [(np.array([[-50.0, 0.0], [50.0, 0.0]]), 4.0)]       # (the road through the middle)
+        self.assertIsNone(gs._lane_site(self.ST, self.lanes(), [], road, gs.PUMP_KIT))
