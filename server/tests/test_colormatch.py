@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -31,6 +32,8 @@ import earthd  # noqa: E402
 import farfield as ff  # noqa: E402
 import geodesy  # noqa: E402
 import imagery  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import standins  # noqa: E402  (a second global layer for the golden renders, "s2other")
 
 RZ = 14                                 # test regions: z14 tiles
 LAT0, LON0 = 37.31, -103.87             # an arbitrary place for the synthetic world
@@ -139,11 +142,12 @@ def noise_tile(*seed):
 
 
 class WorldImagery(imagery.Imagery):
-    """The world's tiles (USGS z14..16 inside its box, EOX 2023 z14 there), seeded noise for the
-    rest (so the coverage probes count it as covered). No disk, no network."""
+    """The world's tiles (USGS z14..16 inside its box, its Sentinel-2 at z14 there from either reference, the packs or
+    EOX 2016), seeded noise for the rest (so the coverage probes count it as covered). No disk, no network. The chain
+    has no packs (the reference is EOX 2016 alone) unless given."""
 
-    def __init__(self, cache_dir, world, **kw):
-        super().__init__(cache_dir, ("usgs", "eox2023", "eox2016"), **kw)
+    def __init__(self, cache_dir, world, chain=("usgs", "eox2016"), **kw):
+        super().__init__(cache_dir, chain, **kw)
         self.world = world
         self.loads = {}
 
@@ -155,7 +159,7 @@ class WorldImagery(imagery.Imagery):
             if z < 14:
                 return imagery.as_tile(noise_tile(z, x, y))
             return imagery.as_tile(self.world.usgs(z, x, y)) if self.world.covered(z, x, y) else None
-        if src.name == "eox2023" and z == 14 and self.world.covered(z, x, y):
+        if src.name in ("bngs2", "eox2016") and z == 14 and self.world.covered(z, x, y):
             return imagery.as_tile(self.world.s2(x, y))
         return imagery.as_tile(noise_tile(z, x, y, len(src.name)))
 
@@ -550,7 +554,7 @@ class WorldTest(unittest.TestCase):
 
     def test_other_sources_and_coarser_zooms_untouched(self):
         n = np.zeros((256, 256, 3), np.uint8) + 90
-        e = (imagery.SOURCES["eox2023"], 16, self.world.X0 * 4, self.world.Y0 * 4)
+        e = (imagery.SOURCES["eox2016"], 16, self.world.X0 * 4, self.world.Y0 * 4)
         self.assertEqual(self.c.apply(e, n, self.im), (None, True))
         self.assertEqual(self.c.apply((U, 13, self.world.X0 // 2, self.world.Y0 // 2), n, self.im), (None, True))
 
@@ -601,9 +605,9 @@ class NoSeamTest(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(c.dir, str(rk[0]), f"{rk[1]}.none")))
             key = (U, 16, rk[0] * 4 + 1, rk[1] * 4 + 2)
             t = im.tiles([key])[key]
-            t0 = time.perf_counter()
+            t0 = time.thread_time()             # (CPU time: a preempted wall-clock 5 ms measured the machine's load)
             self.assertEqual(c.apply(key, t.rgb, im), (None, True))
-            self.assertLess(time.perf_counter() - t0, 0.005)
+            self.assertLess(time.thread_time() - t0, 0.005)
             frame = geodesy.EnuFrame(*lonlat(w, *w.P))
             got, used = im.render(frame, *imagery.gutter_square(-300.0, -300.0, 600.0, 256), 256)
             im.close()
@@ -617,16 +621,19 @@ class NoSeamTest(unittest.TestCase):
 
 
 class FallbackImagery(WorldImagery):
-    """S2 2023 missing on the world's east column of z14 tiles: the per-tile fallback takes S2 2016
-    there, in a palette of its own (a straight step in S2 only, along the tile edge)."""
+    """The packs (at z14 here: S2_Z14) missing on the world's east column of z14 tiles: the per-tile fallback takes EOX
+    2016 there, in a palette of its own (a straight step in S2 only, along the tile edge)."""
     TINT16 = np.array([0.8, 0.9, 1.35], np.float32)
+
+    def __init__(self, cache_dir, world, **kw):
+        super().__init__(cache_dir, world, chain=("bngs2", "usgs", "eox2016"), **kw)
 
     def _load(self, key):
         src, z, x, y = key
         if z == 14 and src.name in cm.REFS and self.world.covered(z, x, y) and x == self.world.X0 + 1:
             with self._lock:
                 self.loads[(src.name, z)] = self.loads.get((src.name, z), 0) + 1
-            if src.name == "eox2023":
+            if src.name == "bngs2":
                 return None
             return imagery.as_tile(ds.to_srgb(np.clip(ds.to_lin(self.world.s2(x, y)) * self.TINT16, 0, 1)))
         return super()._load(key)
@@ -634,9 +641,11 @@ class FallbackImagery(WorldImagery):
 
 class S2OnlyStepTest(unittest.TestCase):
     def test_fallback_edge_not_imported(self):
-        """The edge between S2 2023 and the 2016 fallback is not a survey seam: no field, USGS
+        """The edge between the packs and the EOX 2016 fallback is not a survey seam: no field, USGS
         unchanged (§5: a step in S2 only is never imported into USGS)."""
-        with tempfile.TemporaryDirectory() as tmp:
+        from dataclasses import replace
+        z14 = replace(imagery.SOURCES["bngs2"], max_zoom=14, max_view_zoom=14, zoom_max_lat=())
+        with mock.patch.dict(imagery.SOURCES, {"bngs2": z14}), tempfile.TemporaryDirectory() as tmp:
             w = World(seam=False)
             c = cm.ColorMatch(os.path.join(tmp, "c"), "s2", region_z=RZ)
             im = FallbackImagery(os.path.join(tmp, "c", "imagery"), w, colormatch=c, tone=0.0)
@@ -790,7 +799,7 @@ class CacheTest(unittest.TestCase):
         out = corrected(c, im, keys)
         im.close()
         self.assertEqual(im.loads.get(("usgs", 14), 0), 0)        # no analysis
-        self.assertEqual(im.loads.get(("eox2023", 14), 0), 0)
+        self.assertEqual(im.loads.get(("eox2016", 14), 0), 0)
         for k in keys:
             self.assertTrue((out[k] == self.out[k]).all(), k)
         self.assertGreater(c.stats.get("corrected", 0), 0)
@@ -812,7 +821,18 @@ class CacheTest(unittest.TestCase):
         self.assertIsNone(c.field(rk, enqueue=False))
         self.assertIsNone(c._load(rk, "seams"))
         c.close()
-        c = cm.ColorMatch(root, "s2", region_z=RZ)  # the right meta: read back
+        c = cm.ColorMatch(root, "s2", region_z=RZ)  # the right meta: read back (bound to a chain without the packs,
+        c.bind(types.SimpleNamespace(chain=(imagery.SOURCES["usgs"], imagery.SOURCES["eox2016"]))) # as they were made)
+        self.assertEqual(c.meta["refs"], "eox2016")
+        self.assertIsInstance(c.field(rk, enqueue=False), cm.Field)
+        c.close()
+        c = cm.ColorMatch(root, "s2", region_z=RZ)  # bound to a chain with them: made against another reference
+        c.bind(types.SimpleNamespace(chain=(imagery.SOURCES["bngs2"], imagery.SOURCES["usgs"])))
+        self.assertEqual((c.refs, c.meta["refs"]), (("bngs2", "eox2016"), "bngs2,eox2016"))
+        self.assertIsNone(c.field(rk, enqueue=False))
+        c.close()
+        c = cm.ColorMatch(root, "s2", region_z=RZ)
+        c.bind(types.SimpleNamespace(chain=(imagery.SOURCES["usgs"],)))
         self.assertIsInstance(c.field(rk, enqueue=False), cm.Field)
         c.close()
         # a stale field is computed again (from the cached seams: no detection)
@@ -910,19 +930,46 @@ class FieldScaleTest(unittest.TestCase):
             a = np.clip(0.5 + cls.d16[r:r + 512] / 2, 0, 1)[..., None]
             cls.raw[r:r + 512] = ds.to_srgb(cls.img[r:r + 512] * (1 + a * (GAIN - 1)))
 
+    @staticmethod
+    def ref_work(rgb, g, lut_in, lut_out):
+        """The reference workload of test_per_tile_cost, owned by the test (nothing in colormatch can change its cost):
+        apply's bulk per-pixel work on one tile (a LUT gather, the gain, the 16-bit LUT back, the gain-1 mask)."""
+        x = lut_in[rgb] * g
+        out = lut_out[np.minimum(x * 65535 + 0.5, 65535).astype(np.uint16)]
+        same = (g == 1).all(-1)
+        out[same] = rgb[same]
+        return out
+
     def apply16(self, timing=None):
         out = np.empty_like(self.raw)
         M = cm.MARGIN
         pad = np.pad(self.raw, ((M, M), (M, M), (0, 0)), mode="edge")
+        if timing is not None:
+            rng = np.random.default_rng(7)
+            ref_g = np.ones((256, 256, 3), np.float32)        # (gain 1 on one side, as a tile the feather ends in)
+            ref_g[:, 128:] = rng.uniform(0.7, 1.4, (256, 128, 3))
+            ref_luts = (((np.arange(256) / 255.0) ** 2.2).astype(np.float32),
+                        np.rint(np.linspace(0, 255, 65536)).astype(np.uint8))
         for ty in range(16):
             for tx in range(16):
                 t = self.raw[ty * 256:(ty + 1) * 256, tx * 256:(tx + 1) * 256]
                 mg = (lambda ty=ty, tx=tx: pad[ty * 256:ty * 256 + 256 + 2 * M, tx * 256:tx * 256 + 256 + 2 * M])
+                if timing is not None:
+                    # (the reference beside every tile, at the same moment: what this machine's numpy costs right now)
+                    ref = math.inf
+                    for _ in range(3):
+                        t0 = time.thread_time()
+                        self.ref_work(t, ref_g, *ref_luts)
+                        ref = min(ref, time.thread_time() - t0)
+                    timing.setdefault("ref", []).append(ref)
                 best = math.inf
                 for _ in range(3 if timing is not None else 1):
-                    t0 = time.perf_counter()
+                    # (this thread's CPU time: apply is numpy in the calling thread. Wall time measured the machine's
+                    # load: a median of 11.6 ms in the mini PC lane, 6 here, and a 44 ms max beside a CPU burner where
+                    # the thread's own time stayed 3.5 ms)
+                    t0 = time.thread_time()
                     r = self.F.apply(t, 16, tx, ty, 12, mg)
-                    best = min(best, time.perf_counter() - t0)
+                    best = min(best, time.thread_time() - t0)
                 if timing is not None:
                     has_band = (self.F.sid[self.F.pb + ty * 64:self.F.pb + ty * 64 + 64,
                                            self.F.pb + tx * 64:self.F.pb + tx * 64 + 64] >= 0).any()
@@ -976,18 +1023,42 @@ class FieldScaleTest(unittest.TestCase):
             self.assertLessEqual(int(np.percentile(diff[off_line], 99)), 3, z)
 
     def test_per_tile_cost(self):
-        """§7 test 9 (loose): < 10 ms per 256 px tile (the median; any one tile < 25 ms: the max alone failed every
-        gate's loaded parallel pass at ~10.8 ms with medians of 7.9 / 3.6, 2026-11-05), unchanged tiles ~0."""
+        """§7 test 9 (loose): < 10 ms of CPU per 256 px tile (the median; any one tile < 25 ms), unchanged tiles ~0.
+        CPU time of the applying thread, not wall time: wall time failed the gates' loaded parallel passes (a max of
+        ~10.8 ms with medians of 7.9 / 3.6, 2026-11-05; a median of 11.6 ms in the mini PC lane).
+        CPU time still depends on the machine: a slower CPU, or a loaded one (shared caches and memory bandwidth, the
+        SMT sibling), costs more for the same work (the band median 4.5 -> 7.5 ms here beside 4 busy loops, tq348). So
+        the limits hold as they are on a machine as fast as the dev PC, and grow with a reference workload timed beside
+        every tile (ref_work: owned by the test, so no change to colormatch moves it), but only up to SCALE_CAP: a 3x
+        slower apply (band median 11.8-13.1 ms alone, 13.3-18.8 beside 4 busy loops) fails at every allowed scale
+        even when the reference and the apply move differently. A reference beyond TOO_SLOW fails, saying so: no
+        verdict from a machine that busy, rather than limits loose enough to pass a regression.
+        This is an ABSOLUTE budget with a bounded load allowance (at most x1.1), as it always was: not a relative
+        regression detector. A 2x slower apply passes on this PC (band ~8 ms), and a 3x one would on a host 25% faster
+        (Codex r348b); catching those across hosts would need a relative bound, out of scope for this flake fix."""
         t = {}
         self.apply16(t)
+        self.check_per_tile(t)
+
+    REF_MS = 3.6        # ref_work per tile on the dev PC (Ryzen 7 5800XT): 3.0-3.3 ms idle, ~3.9 the game running
+    SCALE_CAP = 1.1     # the limits grow at most this much: 10 ms x 1.1 = 11, under a 3x apply's 11.8 at its fastest
+    TOO_SLOW = 2.0      # a reference over 7.2 ms (3.6 the most seen; ~4.2 expected with the game): too loaded to judge
+
+    def check_per_tile(self, t):
+        ref = 1000 * float(np.median(t.pop("ref")))
         ms = {k: 1000 * float(np.max(v)) for k, v in t.items()}
         med = {k: round(1000 * float(np.median(v)), 2) for k, v in t.items()}
-        print(f"\nper-tile ms at z16 (median): {med}, max {ms}")
-        self.assertLess(med["band"], 10.0)
-        self.assertLess(med.get("smooth", 0), 10.0)
-        self.assertLess(ms["band"], 25.0)
-        self.assertLess(ms.get("smooth", 0), 25.0)
-        self.assertLess(med.get("same", 0), 0.5)
+        scale = ref / self.REF_MS
+        grow = min(max(1.0, scale), self.SCALE_CAP)
+        print(f"\nper-tile ms at z16 (median): {med}, max {ms}; reference {ref:.2f} ms (x{scale:.2f}): "
+              f"limits x{grow:.2f}")
+        self.assertLess(scale, self.TOO_SLOW, f"the machine is too loaded (or slow) to judge a per-tile cost: the "
+                        f"reference work took {ref:.2f} ms a tile, {scale:.2f}x the dev PC's {self.REF_MS} ms")
+        self.assertLess(med["band"], 10.0 * grow)
+        self.assertLess(med.get("smooth", 0), 10.0 * grow)
+        self.assertLess(ms["band"], 25.0 * grow)
+        self.assertLess(ms.get("smooth", 0), 25.0 * grow)
+        self.assertLess(med.get("same", 0), 0.5 * grow)
 
 
 # --- 7. --colormatch off ----------------------------------------------------------------------
@@ -1004,10 +1075,15 @@ class SeededImagery(imagery.Imagery):
         return imagery.as_tile(rng.integers(0, 256, (256, 256, 3), dtype=np.uint8))
 
 
+# The default chain with a second global layer before EOX 2016 (EOX 2023 there until 2026-11-23; the stand-in "s2other"
+# has its name's length, which seeds the noise: the same pixels)
+GOLDEN_CHAIN = tuple(n for d in imagery.DEFAULT_CHAIN for n in ((standins.ALT, "eox2016") if d == "eox2016" else (d,)))
+
+
 def golden(**kw):
     h = hashlib.sha256()
     with tempfile.TemporaryDirectory() as d:
-        im = SeededImagery(d, **kw)
+        im = SeededImagery(d, chain=GOLDEN_CHAIN, **kw)
         f = geodesy.EnuFrame(36.5785, -118.2923)
         for (x0, y0, size, px) in [(0, 0, 64, 256), (-12000, 300, 64, 256), (-2000, -3000, 512, 256),
                                    (-9000, 5000, 4096, 512), (-40000, -20000, 32768, 256)]:
@@ -1021,8 +1097,10 @@ def golden(**kw):
 class FlagOffTest(unittest.TestCase):
     # sha256 of these renders by the imagery code without the de-shadow and colour-match hooks (test_deshadow.FlagOffTest
     # pins the same digests: the finished pyramid's since 2026-10-29)
-    GOLDEN = {1.0: "f0b36dae73d66c9d15d056a6bfbf4b37aee3e0af42ccc53e1de4bdd208790b3c",
-              0.0: "a8c2eedb16fa69f148c11b613099c8d7501e60a2a9cbef2fa1cc48f420a01e47"}
+    # (2026-11-23: the stand-in's name in the per-source counts; the pixels are those of f0b36dae / a8c2eedb, checked
+    # with the name mapped back to eox2023)
+    GOLDEN = {1.0: "b623879eeec89ebce3aac0ec36f947eb1fdc4c7cc1721a02ca3c57b94495918b",
+              0.0: "f647e1532b661e6941b08883ed71f47f5d5b57f9ad4bde2bad24d4b152828eac"}
 
     def test_render_byte_identical_without_colormatch(self):
         for tone, digest in self.GOLDEN.items():
@@ -1040,12 +1118,12 @@ class FlagOffTest(unittest.TestCase):
             self.assertIn("colormatch s2", s2.imagery.summary())
             self.assertEqual(s2.imagery.attribution(), imagery.ATTRIBUTION)
             s2.imagery.close()
-            s3 = earthd.Server(tmp, os.path.join(tmp, "cache"), imagery=("eox2023",), colormatch="s2")
+            s3 = earthd.Server(tmp, os.path.join(tmp, "cache"), imagery=("eox2016",), colormatch="s2")
             self.assertIsNone(s3.colormatch)        # no USGS in the chain: nothing to match
             s3.imagery.close()
             s4 = earthd.Server(tmp, os.path.join(tmp, "cache"), imagery=("usgs",), colormatch="s2")
             self.assertEqual(s4.imagery.attribution(), "Imagery: " + "; ".join(     # the reference is credited
-                imagery.SOURCES[n].attribution for n in ("usgs", "eox2023", "eox2016")))
+                imagery.SOURCES[n].attribution for n in ("usgs", "eox2016")))
             s4.imagery.close()
             s5 = earthd.Server(tmp, os.path.join(tmp, "cache"), imagery=("usgs",))
             self.assertEqual(s5.imagery.attribution(), "Imagery: " + imagery.SOURCES["usgs"].attribution)
@@ -1055,10 +1133,10 @@ class FlagOffTest(unittest.TestCase):
         """The command line turns s2 on when the imagery chain has USGS (in-game checks 2026-10-11);
         an explicit flag wins; no USGS / no imagery: off. Server() itself keeps off."""
         self.assertEqual(cm.MODES[0], "off")
-        chain = imagery.parse_chain("usgs,eox2023,eox2016")
+        chain = imagery.parse_chain("usgs,eox2016")
         self.assertEqual(earthd.resolve_colormatch(None, chain), "s2")
         self.assertEqual(earthd.resolve_colormatch("off", chain), "off")
-        self.assertEqual(earthd.resolve_colormatch(None, imagery.parse_chain("eox2023")), "off")
+        self.assertEqual(earthd.resolve_colormatch(None, imagery.parse_chain("eox2016")), "off")
         self.assertEqual(earthd.resolve_colormatch(None, imagery.parse_chain("off")), "off")
         import inspect
         self.assertEqual(inspect.signature(earthd.Server).parameters["colormatch"].default, "off")
@@ -1167,6 +1245,10 @@ class FakeDem:
         return {}
 
 
+import genground  # noqa: E402
+
+
+@mock.patch.object(genground, "ON", False)      # (the 1 m photos' path, BNE_GEN_GROUND=off)
 class ServerRetextureTest(unittest.TestCase):
     def test_stale_texture_rendered_again(self):
         tmp, cache, world, c, im, raw, out, _ = world_run()
@@ -1192,6 +1274,7 @@ class ServerRetextureTest(unittest.TestCase):
         self.addCleanup(s.imagery.close)
         res = imagery.ground_res(LAT0, 16)
         a = s.new_anchor(*lonlat(world, world.P[0] - 128 / res, world.P[1] + 128 / res))    # P mid-tile
+        s.anchors[a.id] = a                         # (a kept anchor: farowner O5 admits no writer for a pruned one)
         tile = ff.tile_of("0_0_0")
         ck = (a.id, tile.key)
 
@@ -1223,7 +1306,7 @@ class ServerRetextureTest(unittest.TestCase):
         px = s.tex_size(tile.level)
         rgb, _ = s.imagery.render(a.frame, *imagery.gutter_square(x0, y0, tile.size, px), px)
         with open(p1, "rb") as f1:
-            self.assertEqual(f1.read(), imagery.encode_dds(rgb))
+            self.assertEqual(f1.read(), imagery.encode_dds(rgb, imagery.FAR_SRGB))
         s._evict_tile(ck)                           # a later full build takes the next name
         self.assertEqual(s.tex_rev[ck], 2)
         self.assertEqual(s.texture_name(a.id, tile.key, s.tex_rev[ck]), f"far_{a.id}_0_0_0_r2.dds")
@@ -1243,8 +1326,8 @@ class ServerRetextureTest(unittest.TestCase):
             self.assertEqual(s.tex_rev.get(ck), 1)
             ck2 = (0, "0_0_1")
             s.tiles[ck2] = earthd.TileInfo([0, 0, 0], 0.0, None, 0.0, None, 0, 0.0, "m", "far_0_0_0_1.dds")
-            s._evict_tile(ck2)                      # nothing pending, never re-rendered: the name stays
-            self.assertNotIn(ck2, s.tex_rev)
+            s._evict_tile(ck2)                      # nothing pending, never re-rendered: the next name all the same
+            self.assertEqual(s.tex_rev.get(ck2), 1)  # (restore or a rebuild may write another size: Codex r259p S2)
 
 
 if __name__ == "__main__":

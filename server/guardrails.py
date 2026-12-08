@@ -30,7 +30,8 @@ BBOX_PAD_M = 2.0
 GROUPS = ("guardrail", "guardrail_start", "guardrail_end", "guardrail_back", "guardrail_back_start",
           "guardrail_back_end", "jersey", "jersey_end", "cable", "kantstolpe",
           "se_f17", "se_f17_400", "se_f17_300", "se_f17_200", "se_f18_11", "se_f18_12", "se_f18_21", "se_f2", "se_c1",
-          "se_b3", "se_e1", "se_e2", "se_a19")      # (sesigns.py's: rows go in after every barrier's, medians only reads those)
+          "se_b3", "se_e1", "se_e2", "se_a19", "se_c1_t", "se_e16_r", "se_e16_l",
+          "se_e9", "se_e10")      # (sesigns.py's: rows go in after every barrier's, medians only reads those)
 STOCK_GROUPS = GROUPS
 import euguardrails
 ALL_GROUPS = GROUPS + euguardrails.GROUPS
@@ -43,28 +44,41 @@ KINDS = {"guard_rail": 0, "jersey_barrier": G_JERSEY, "cable_barrier": G_CABLE} 
 HEIGHTS = {G_JERSEY: 0.88, G_JERSEY_END: 0.88, G_CABLE: 1.0}                       # (the rest: MODULE_HEIGHT_M)
 
 
+# A guard rail mapped in concrete is a concrete wall (OSM barrier=guard_rail + material=concrete: I-81 at Bristol VA's
+# median, a Jersey wall in the street photos, drawn as Italy's steel rail inside the lane; the player's report
+# JRHVD9QF, 2026-11-19): the stock jersey barrier, as barrier=jersey_barrier is.
+CONCRETE_MATERIALS = {"concrete", "reinforced_concrete", "precast_concrete"}
+
+
+def _osm_tags(feats, i):
+    """The preserved OSM tags of feature i as a dict ({} none or unreadable)."""
+    tags = feats.attrs.get("tags")
+    if tags is None:
+        return {}
+    try:
+        values = json.loads(str(tags[i]))
+    except (TypeError, ValueError):
+        return {}
+    # source_tags is optional in Overture and may be absent, JSON null, or another
+    # JSON value. Only an object can contain OSM tag keys.
+    return values if isinstance(values, dict) else {}
+
+
 def _barrier_kind(feats, i):
     """A mapped barrier line's kind among KINDS, or None: Overture's normalized class, falling back to the preserved
-    OSM tags."""
+    OSM tags; a guard rail mapped in concrete (CONCRETE_MATERIALS) is a jersey barrier."""
     classes = feats.attrs.get("class")
     subtypes = feats.attrs.get("subtype")
     cls = str(classes[i]).strip().lower() if classes is not None else ""
     subtype = str(subtypes[i]).strip().lower() if subtypes is not None else ""
-    if subtype == "barrier" and cls in KINDS:
-        return cls
-    tags = feats.attrs.get("tags")
-    if tags is None:
-        return None
-    try:
-        values = json.loads(str(tags[i]))
-    except (TypeError, ValueError):
-        return None
-    # source_tags is optional in Overture and may be absent, JSON null, or another
-    # JSON value. Only an object can contain OSM tag keys.
-    if not isinstance(values, dict):
-        return None
-    v = str(values.get("barrier", "")).strip().lower()
-    return v if v in KINDS else None
+    values = _osm_tags(feats, i)
+    kind = cls if subtype == "barrier" and cls in KINDS else None
+    if kind is None:
+        v = str(values.get("barrier", "")).strip().lower()
+        kind = v if v in KINDS else None
+    if kind == "guard_rail" and str(values.get("material", "")).strip().lower() in CONCRETE_MATERIALS:
+        return "jersey_barrier"
+    return kind
 
 
 def _is_guardrail(feats, i):
@@ -387,6 +401,20 @@ def _overlaps_bridge_approach(a, b, run):
     checks avoid treating a crossing road's rail as a bridge approach.
     """
     line = np.asarray(run.get("line", ()), np.float64).reshape(-1, 2)
+    if len(line) >= 2:
+        # (a module far from both of the run's ends has no sample near either: no answer to compute. A sample is
+        # within hypot(JOIN_LENGTH_M, JOIN_LATERAL_M) of the end it is near; its distance to that end is at least the
+        # module's start's largest coordinate difference less the module's length (L1). A NaN compares false: the
+        # whole test then. Called per module per parapet run, ~2.5 s of a Montreal rail tile in numpy, 2026-11-21)
+        ax, ay, bx, by = float(a[0]), float(a[1]), float(b[0]), float(b[1])
+        reach = abs(bx - ax) + abs(by - ay) + JOIN_LENGTH_M + JOIN_LATERAL_M + SPAN_TOL_M + 1.0
+        far = 0
+        for e in (line[0], line[-1]):
+            ex, ey = float(e[0]), float(e[1])
+            if max(abs(ex - ax), abs(ey - ay)) > reach:
+                far += 1
+        if far == 2:
+            return False
     a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)
     d = b - a
     length = float(dnp.hypot(d[0], d[1]))
@@ -473,6 +501,74 @@ def _deck_segments(decks):
 RAIL_CLEAR_M = 0.25             # m a rail across a road's line keeps clear of its carriageway's edge
 LANE_CENTER_M = 1.5             # m of the centre line that stays put: a median, not a side rail drawn in the lane
 CROSS_SAMPLES = 7               # points along a module checked
+# Nor across a deck's lanes at its own height (a stacked interchange, tq337: rails mapped 34-90 deg across a
+# motorway deck, related to a nearer aligned deck, stood at the crossed deck's height, 38 modules in its lanes at one
+# junction). The test is made at the height a row is given, against every deck at that level, so the deck it is
+# related to and the one whose height it took need not be the same, and it holds whichever that is.
+LANE_PARALLEL_DOT = 0.97        # |cos| of 14 deg: a module this well aligned with a deck runs along it
+LANE_INSET_M = 0.3              # m inside a deck's drawn outline (its uncertainty) a skewed module may reach
+LANE_LEVEL_TOL_M = 2.5          # m: a deck this near a module's height is its level (stacked decks: 5 m and more)
+# Known gaps of this test (reviewed residuals, not done):
+#  - It does not cover rails crossing at 14 deg or less (treated as aligned), nor rails crossing a road at ground
+#    level (the ground mode is unchanged: only deck and median rows are tested).
+#  - The deck height is taken on the deck's own line, and the module's height is linear between its ends (a flat-z
+#    test), not a height sampled across the carriageway, so a banked or sloping deck can differ a little.
+#  - The lane test uses the drawn pavement width; a shoulder-only flare inside that width, outside the travel lanes,
+#    is judged the same as a rail across the lanes.
+
+
+def _deck_level_segments(decks):
+    """Deck centre-line segments with their end heights: start, unit, length, half width, z0, z1. Decks and segments
+    without a finite height are left out (no level: never tested against)."""
+    cols = {"a": [], "unit": [], "len": [], "half": [], "z0": [], "z1": []}
+    for deck in decks or ():
+        line = np.asarray(deck.get("n", ()), np.float64)
+        if line.ndim != 2 or len(line) < 2 or line.shape[1] < 3:
+            continue
+        d = np.diff(line[:, :2], axis=0)
+        length = dnp.hypot(d[:, 0], d[:, 1])
+        width = float(deck.get("w", 0.0))
+        keep = (length > 1e-6) & np.isfinite(line[:-1, 2]) & np.isfinite(line[1:, 2])
+        if not keep.any():
+            continue
+        cols["a"].append(line[:-1, :2][keep])
+        cols["unit"].append(d[keep] / length[keep, None])
+        cols["len"].append(length[keep])
+        cols["half"].append(np.full(int(keep.sum()), max(0.0, width if np.isfinite(width) else 0.0) / 2.0))
+        cols["z0"].append(line[:-1, 2][keep])
+        cols["z1"].append(line[1:, 2][keep])
+    if not cols["a"]:
+        return None
+    return {key: np.concatenate(val) for key, val in cols.items()}
+
+
+def _across_deck_lanes(a, b, za, zb, lsegs):
+    """Whether a module (a to b, at heights za to zb) stands across a deck's lanes at its own height: one of
+    CROSS_SAMPLES points along it is more than LANE_INSET_M inside the drawn half width of a deck segment it is not
+    aligned with (|dot| < LANE_PARALLEL_DOT) whose height there is within LANE_LEVEL_TOL_M of its own, and inside the
+    outline (half + RAIL_CLEAR_M) of no aligned segment at that level (the deck it runs along: its centre or median
+    rail, a ramp's rail where outlines overlap). Order-free (any over all segments). A function of the module's line
+    and heights only: a cap, on its module's line, gets the module's decision."""
+    if lsegs is None:
+        return False
+    a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)
+    direction = b - a
+    length = float(dnp.hypot(direction[0], direction[1]))
+    if length < 1e-6:
+        return False
+    s = np.linspace(0.0, 1.0, CROSS_SAMPLES)
+    pts = a + s[:, None] * direction
+    zr = float(za) + s * (float(zb) - float(za))
+    su, sl, sh = lsegs["unit"], lsegs["len"], lsegs["half"]
+    par = np.abs(dnp.matmul(su, direction / length)) >= LANE_PARALLEL_DOT
+    v = pts[:, None, :] - lsegs["a"][None]
+    along = np.clip(np.sum(v * su[None], axis=2), 0.0, sl[None])
+    d = dnp.hypot(*(v - along[..., None] * su[None]).transpose(2, 0, 1))
+    zs = lsegs["z0"][None] + (lsegs["z1"] - lsegs["z0"])[None] * (along / sl[None])
+    level = np.abs(zs - zr[:, None]) <= LANE_LEVEL_TOL_M
+    deep = ((d < sh[None] - LANE_INSET_M) & level & ~par[None]).any(axis=1)
+    owned = ((d < sh[None] + RAIL_CLEAR_M) & level & par[None]).any(axis=1)
+    return bool(np.any(deep & ~owned))
 
 
 def _road_segments(roads):
@@ -912,6 +1008,9 @@ def _mapped_forest_rows(frame, infra_fn, exact, elev, decks=(), parapets=(), bri
                 line = line[np.r_[True, seglen > 1e-4]]
                 if len(line) < 2:
                     continue
+                bands = getattr(elev, "content_bands", None)
+                if bands and deck_hint is not True and bands.intersects(line, JOIN_LENGTH_M):
+                    continue
                 closed_a = closed_b = False         # (an end run on to a deck: it joins the bridge's rail, no cap)
                 if rail and deck_hint is not False:
                     line, closed_a, closed_b = _close_gap_to_deck(line, ends)
@@ -1086,6 +1185,7 @@ def _mapped_forest_rows(frame, infra_fn, exact, elev, decks=(), parapets=(), bri
                 sample_deck_hints.append(None)
     heights, ground_z, deck_z = _surface_info(frame, np.asarray(sample_points, np.float64), elev, decks,
                                               deck_preference=sample_deck_hints)
+    lsegs = _deck_level_segments(decks)
     rows = []
     for i, pl in enumerate(placements):
         j = slice(3 * i, 3 * i + 3)
@@ -1106,6 +1206,8 @@ def _mapped_forest_rows(frame, infra_fn, exact, elev, decks=(), parapets=(), bri
             z, za, zb = (float(dz[0]) if np.isfinite(dz[0]) else z,
                          float(dz[1]) if np.isfinite(dz[1]) else za,
                          float(dz[2]) if np.isfinite(dz[2]) else zb)
+            if _across_deck_lanes(pl["ma"], pl["mb"], za, zb, lsegs):
+                continue                # across the lanes of a deck at the height it stands at: no rail stands there
         elif mode == "join":
             gz = ground_z[j]
             at = pl["axis_at"]
@@ -1210,9 +1312,9 @@ def bridge_rows(parapets, frame=None):
             b, _ = _at(line, arc, sb)
             if float(dnp.hypot(*(b - a))) < 0.05:
                 continue
-            za, zb = float(np.interp(sa, arc, z)), float(np.interp(sb, arc, z))
+            za, zb = float(dnp.interp(sa, arc, z)), float(dnp.interp(sb, arc, z))
             p = 0.5 * (a + b)
-            zp = float(np.interp(0.5 * (sa + sb), arc, z))
+            zp = float(dnp.interp(0.5 * (sa + sb), arc, z))
             if frame is not None:
                 pla, plo, _ = frame.enu_to_geodetic(float(p[0]), float(p[1]), 0.0)
                 key = f"bridge:{float(pla):.6f}:{float(plo):.6f}"
