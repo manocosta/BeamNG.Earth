@@ -150,6 +150,7 @@ EXERCISED_ELSEWHERE = {"debug_map_result",  # test_cliff_debuglayers exercises s
                        "map_labels_result",                          # the 3D map's labels: asked in map mode
                        "places_result",                              # the modding API's places (test_places_api)
                        "towns_result",                               # the modding API's towns (test_places_api)
+                       "place_details_result",                       # the modding API's place details (test_place_details)
                        "ground_result",                              # the modding API's ground heights (test_places_api)
                        "globe",                                      # the 3D map's globe: needs EOX tiles
                        "random_place_result", "place_previews_ready",  # the level select: map data / imagery
@@ -324,6 +325,17 @@ class AgreementTableTest(unittest.TestCase):
                 self.assertLessEqual(set(message.get("include", ())), set(SHAPES), (side, kind))
         self.assertTrue({"pose.cam", "weather.cover", "weather.wind", "weather.aloft"} <= set(NESTED))
 
+    def test_hello_api_caps(self):
+        """(ours, Codex F12 on #1566) the server's hello lists the modding API calls it answers (apiCaps: an optional
+        field, so an older server sends none and api.has() is false for them in the mod); the protocol stays 4."""
+        spec = TABLE["server_to_mod"]["hello"]["fields"]["apiCaps"]
+        self.assertEqual(spec["type"], "list")
+        self.assertTrue(spec.get("optional"))
+        self.assertEqual(list(earthd.API_CAPS), ["placeDetails"])
+        self.assertEqual(earthd.PROTOCOL, 4)
+        api = (LUA / "api.lua").read_text(encoding="utf-8")
+        self.assertIn("apiCaps", api)
+
 
 class SessionsAgreementTest(test_server.ServerHarness):
     """hello / pose `sessions` (docs/ROADMAP.md "Robustness" 3): the mod names the session folders its
@@ -359,6 +371,7 @@ class SessionsAgreementTest(test_server.ServerHarness):
                      "sessions": [old, self.server.sid]})
         m, _ = self.c.until(lambda m: m["type"] == "hello", 10)
         self.assertNotIn("sessions", m, "the server's hello is unchanged")
+        self.assertEqual(m.get("apiCaps"), ["placeDetails"], "the modding API calls this server answers")
         self.assertEqual(self.conn().sessions, {old})
         self.c.send({"type": "pose", "anchorId": 99, "x": 0, "y": 0, "z": 0, "vx": 0, "vy": 0, "lat": test_server.LAT,
                      "lon": test_server.LON, "speed": 0, "held": [], "sessions": [old]})
@@ -909,7 +922,9 @@ class ServerMessagesTest(test_server.ServerHarness):
         b = until(lambda m: m["type"] == "anchor_ready")
         c.send({"type": "commit_anchor", "anchorId": b["anchorId"]})
         c.send({"type": "commit_terrain", "anchorId": b["anchorId"], "cx": 0, "cy": 0})
-        self.pose(b["anchorId"], 0, 0)
+        # (held: as the mod sends farfield.heldAnchors() in every pose, the server keeps the first anchor's files, whose
+        # textures are read below; without it the harness's 0.5 s prune_delay raced the reading, tq371)
+        self.pose(b["anchorId"], 0, 0, held=[aid])
         until(lambda m: m["type"] == "far_done" and m["anchorId"] == b["anchorId"], 120)
         seen += c.drain(0.3)
         kinds = {m["type"] for m in seen}

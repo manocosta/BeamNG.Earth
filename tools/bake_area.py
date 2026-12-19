@@ -23,6 +23,18 @@ sys.path.insert(0, SERVER)
 import npyguard  # noqa: E402,F401  (first: numpy's AVX-512 kernels held back before anything imports numpy)
 
 
+def _recording_store(orig_store, rec):
+    """PlanCache.store, each plan it persisted also noted in rec (what it takes past persist is passed through)."""
+    def store(self, key, plans, keeps, covers, opens, decks=None, persist=False, **kwargs):
+        ok = orig_store(self, key, plans, keeps, covers, opens, decks, persist=persist, **kwargs)
+        if ok and persist:
+            rec.write(json.dumps({"plans": [int(k) for k in key], "sig": self.signature,
+                                  "path": self._path(key)}) + "\n")
+            rec.flush()
+        return ok
+    return store
+
+
 def _worker(args):
     cache, cells, out_jsonl, wid = args
     import logging
@@ -33,7 +45,7 @@ def _worker(args):
     import plancache
     import roads
     earthd.raise_open_files()
-    bw.init(cache, False, True, True, True, True, None, logging.WARNING, True, True, 0, None, False)
+    bw.init(cache, False, True, True, True, True, None, logging.WARNING, bw.AIRPORTS_POINTER, True, 0, None, False)
     import roadz
     if roadz.ON and roadz.DE_ON:            # (Germany's measured decks' build: in versions(), decided before planning,
         import dedom                        # the same in every worker through the run's session)
@@ -42,14 +54,6 @@ def _worker(args):
     orig_store = plancache.PlanCache.store
     orig_facts = roads._facts_store
 
-    def store(self, key, plans, keeps, covers, opens, decks=None, persist=False):
-        ok = orig_store(self, key, plans, keeps, covers, opens, decks, persist=persist)
-        if ok and persist:
-            rec.write(json.dumps({"plans": [int(k) for k in key], "sig": self.signature,
-                                  "path": self._path(key)}) + "\n")
-            rec.flush()
-        return ok
-
     def facts(feats, kind, extra, data):
         orig_facts(feats, kind, extra, data)
         cid = feats.__dict__.get("_bnge_cell")
@@ -57,7 +61,7 @@ def _worker(args):
             rec.write(json.dumps({"facts": kind, "extra": extra, "cell": cid[0], "versions": cid[2],
                                   "data": data}) + "\n")
             rec.flush()
-    plancache.PlanCache.store = store
+    plancache.PlanCache.store = _recording_store(orig_store, rec)
     roads._facts_store = facts
     lat0, lon0 = cells[0][3], cells[0][4]
     g, _ = bw._s.anchor(1, lat0, lon0)
@@ -128,6 +132,11 @@ def main():
     cells = [(k.z, k.x, k.y, *k.center()) for k in keys]
     print(f"{len(cells)} cells, {a.procs} processes", flush=True)
     os.makedirs(a.cache, exist_ok=True)
+    # (this process prunes the map-data mirror its workers write: tq1660 design 2; the workers only signal)
+    import mapdata
+    start_pruner = getattr(mapdata, "start_pruner", None)   # (a --tree/--server-dir checkout may predate it)
+    if start_pruner is not None:
+        start_pruner(a.cache)
     plancache.start_run(a.cache)            # (one run: the workers share plans, lock files)
     import pagesdata                        # (one build of each weekly dataset in every worker: pagesdata's session)
     pagesdata.ensure_session(a.cache)

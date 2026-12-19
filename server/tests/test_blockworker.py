@@ -163,6 +163,39 @@ class GermanRoutesTest(unittest.TestCase):
         wide = self.routes("tile", self.MUNICH, poles="europe")[0][0]
         self.assertGreater(len(wide), len(self.routes("tile", self.MUNICH)[0][0]), "the kit's 200 m: more cells")
 
+    def test_a_thread_mode_tiles_fault_stays_its_own(self):
+        # (tq515, Codex round 1: the in-process road tile, --road-processes 0, ran in no revisit scope: a fault met in
+        # it - a cold 3dmr.eu search that failed, a model whose info failed - was the process's, and a build in
+        # another thread, clean, was then not kept)
+        import earthd
+        import revisit
+        import threedmr
+        cache = tmp_cache(self)
+
+        def build_tile(*a, **k):
+            with mock.patch.object(threedmr, "_region_backoff", {}), \
+                    mock.patch("threedmr._urllib_fetch", side_effect=OSError("network down")):
+                if threedmr.region_ids(0.1, 0.1, cache) != []:
+                    raise AssertionError("no models from a failed search")
+            return []
+        errors = []
+
+        def tracker():
+            try:
+                earthd.Server.build_roads_tile(ns, 1, 0, 0)
+            except BaseException as e:      # (reported in the test's thread)
+                errors.append(e)
+        with tempfile.TemporaryDirectory() as out, \
+                mock.patch.object(roads, "build_tile", side_effect=build_tile) as built:
+            ns = self.server(self.BALTIMORE, out, False, "off")
+            with revisit.scope() as other:      # (another build, in this thread, reading nothing that failed)
+                t = threading.Thread(target=tracker)
+                t.start()
+                t.join()
+            self.assertEqual(errors, [])
+            self.assertEqual(built.call_count, 1)
+        self.assertTrue(other.kept_until()[0], "the road tile's fault is its own build's")
+
     def test_graph_routes_in_process_as_in_a_road_process(self):
         for at, on, want in ((self.MUNICH, True, True), (self.MUNICH, False, False), (self.SALZBURG, True, False)):
             pool, here = self.routes("graph", at, on)
@@ -336,6 +369,28 @@ class SkinInputsTest(unittest.TestCase):
         self.assertIsNone(blockworker._skin_inputs(key, out, lambda: built.append(1)), "gone: built again")
         self.assertEqual(built, [1])
 
+    def test_used_inputs_survive_capacity_and_can_be_shed(self):
+        import pickle
+
+        rebuild = mock.Mock(side_effect=AssertionError("skin file already present"))
+        with tempfile.TemporaryDirectory() as out, mock.patch.object(blockworker, "_geo_inputs", {}), \
+                mock.patch.object(blockworker, "_geo_graders", {"frame": object()}), \
+                mock.patch.object(blockworker, "GEO_INPUTS_KEPT", 2):
+            for key in ("a", "b", "c"):
+                p = os.path.join(out, blockworker.geo_names(key)["inputs"])
+                blockworker._write_bytes(p, pickle.dumps({"h": key}))
+            used = blockworker._skin_inputs("a", out, rebuild)
+            blockworker._skin_inputs("b", out, rebuild)
+            self.assertIs(blockworker._skin_inputs("a", out, rebuild), used)
+            blockworker._skin_inputs("c", out, rebuild)
+            self.assertEqual(list(blockworker._geo_inputs), ["a", "c"])
+            im = mock.Mock()
+            blockworker._State._clear_scene_memory(SimpleNamespace(image_sources={"chain": im}))
+            im.clear_memory.assert_called_once_with()
+            self.assertFalse(blockworker._geo_inputs or blockworker._geo_graders)
+            self.assertEqual(blockworker._skin_inputs("a", out, rebuild), used)
+            rebuild.assert_not_called()
+
 
 class GermanCacheKeyTest(unittest.TestCase):
     """The revisit keys of a road tile and of a geotile's content with the German junction signs: off, or on away
@@ -433,7 +488,7 @@ class FarTileTest(unittest.TestCase):
         px = 128
         with tempfile.TemporaryDirectory() as cache, tempfile.TemporaryDirectory() as out:
             blockworker._s = SimpleNamespace(dem=FakeDem(), md=None, widths=None, surface=None, airports=None, sea=None,
-                                             cache_dir=cache, imagery=None,
+                                             cache_dir=cache, image_sources={},
                                              anchor=lambda aid, lat, lon: (None, None))
             tex = {"path": os.path.join(out, "worker.dds"), "px": px, "chain": ["usgs"], "tone": 1.0,
                    "leaf_on": True, "season_mode": "off"}
@@ -465,7 +520,7 @@ class BasePhotoTest(unittest.TestCase):
         x0, y0, size, px = -512.0, -512.0, 1024.0, 256
         with tempfile.TemporaryDirectory() as cache, tempfile.TemporaryDirectory() as out, \
                 tempfile.TemporaryDirectory() as user:
-            blockworker._s = SimpleNamespace(dem=FakeDem(), md=None, cache_dir=cache, imagery=None)
+            blockworker._s = SimpleNamespace(dem=FakeDem(), md=None, cache_dir=cache, image_sources={})
             tex = {"chain": ["usgs"], "tone": 1.0, "leaf_on": True, "season_mode": "off"}
             args = (LAT, LON, x0, y0, size, px, tex, True, 15, os.path.join(out, "worker.png"),
                     (user, "/temp/x/worker.png", "/levels/x/ao.png", 251))
@@ -1095,3 +1150,110 @@ class MouthGroundTest(unittest.TestCase):
         spared = (X < roads.MOUTH_GROUND_SQUARES) & (X > -3.0) & (np.abs(Y) <= hw)
         self.assertFalse(mask[spared].any())
         self.assertTrue(mask[(X >= 2.0)].all(), "inside the box and past its own far end (no mouth): as it was")
+
+
+class ThreeDmrFirstTest(unittest.TestCase):
+    """tq529 D1: a road tile with buildings runs its two 3dmr.eu scans (buildings.tile_models, bridge_footprints)
+    right after the NYC tanks' fetch starts, before worldprops.tile_props (whose ground waits on the road plans), and
+    road_tile_items gets tile_models' list as custom=. Same 3dmr.eu calls in the same order per job: only the
+    wall-clock moves."""
+
+    def build(self):
+        import buildings
+        import threedmr
+        import worldprops
+        ev = []
+        got = {}
+        blockworker._s = SimpleNamespace(md=FakeMapData(None, None), dem=FakeDem(), widths=None, surface=None,
+                                         airports=None, sea=None, lock=threading.Lock(), cache_dir=tmp_cache(self),
+                                         bridges={}, anchor=lambda aid, lat, lon: (None, None))
+        # (model 24: outside tile (0, 0) but within bridge reach: each scan asks its position, neither bakes it)
+        mlat, mlon, _ = FRAME.enu_to_geodetic(roads.TILE + 300.0, 100.0, 0.0)
+
+        def props(frame, tx, ty, md, elev, lamps=None, **kw):
+            ev.append(("tile_props",))
+            elev(np.array([LAT]), np.array([LON]))
+            ev.append(("elev",))
+            return [], set()
+
+        real_items, real_fps = buildings.road_tile_items, buildings.bridge_footprints
+        real_tm = getattr(buildings, "tile_models", None)
+
+        def items(*a, **k):
+            ev.append(("road_tile_items",))
+            got["custom_given"] = k.get("custom", "absent")
+            out = real_items(*a, **k)
+            got["custom_out"] = out[1]
+            return out
+
+        def fps(*a, **k):
+            ev.append(("bridge_footprints",))
+            return real_fps(*a, **k)
+
+        def tm(*a, **k):
+            ev.append(("tile_models",))
+            got["tile_models"] = real_tm(*a, **k)
+            return got["tile_models"]
+
+        def model_position(mid, cache_dir, iface=None, timeout=30.0):
+            ev.append(("model_position", int(mid)))
+            return (float(mlat), float(mlon), False, "api")
+
+        def region_ids(lat, lon, cache_dir, iface=None, timeout=30.0):
+            ev.append(("region_ids",))
+            return [24]
+
+        def local_models(cache_dir):
+            ev.append(("local_models",))
+            return []
+
+        def bridge_footprint(mid, cache_dir, mesh):
+            ev.append(("bridge_footprint", int(mid)))
+            return {"bridge": False}
+
+        patches = [mock.patch.object(worldprops, "tile_props", props),
+                   mock.patch.object(buildings, "road_tile_items", items),
+                   mock.patch.object(buildings, "bridge_footprints", fps),
+                   mock.patch.object(threedmr, "region_ids", region_ids),
+                   mock.patch.object(threedmr, "model_position", model_position),
+                   mock.patch.object(threedmr, "local_models", local_models),
+                   mock.patch.object(threedmr, "bridge_footprint", bridge_footprint),
+                   mock.patch.object(threedmr, "_urllib_fetch_raw", side_effect=AssertionError("no network"))]
+        if real_tm is not None:
+            patches.append(mock.patch.object(buildings, "tile_models", tm))
+        import contextlib
+        with contextlib.ExitStack() as st:
+            for p in patches:
+                st.enter_context(p)
+            out = st.enter_context(tempfile.TemporaryDirectory())
+            blockworker.roads_tile(1, LAT, LON, 15, 0, 0, out, "/temp/x", False, 0.0, buildings=True)
+        return ev, got, blockworker.last_tile_stages()
+
+    def test_the_scans_run_before_tile_props(self):
+        ev, got, _ = self.build()
+        self.assertIn(("tile_models",), ev, "buildings.tile_models is the job's discovery")
+        first_props = ev.index(("tile_props",))
+        asked = [i for i, e in enumerate(ev) if e[0] == "model_position"]
+        self.assertEqual(len(asked), 2, "one position read per model per scan (tile_models, bridge_footprints)")
+        self.assertTrue(all(i < first_props for i in asked), ev)
+        self.assertLess(ev.index(("bridge_footprints",)), first_props, ev)
+        self.assertLess(ev.index(("bridge_footprint", 24)), ev.index(("elev",)), ev)
+        self.assertEqual(ev.count(("road_tile_items",)), 1)
+        self.assertIs(got["custom_given"], got["tile_models"], "road_tile_items gets tile_models' own list")
+        self.assertIs(got["custom_out"], got["tile_models"], "... and hands back that very object")
+        self.assertEqual(ev.count(("region_ids",)), 2, "one region read per scan, none in road_tile_items")
+
+    def test_same_3dmr_calls_in_the_same_order(self):
+        # (dev: road_tile_items' tail scan, then bridge_footprints: the same calls, the same order, per job; the first
+        # local_models is the revisit key's, threedmr.local_signature)
+        ev, _, _ = self.build()
+        calls = [e for e in ev if e[0] in ("region_ids", "model_position", "local_models", "bridge_footprint")]
+        self.assertEqual(calls, [("local_models",), ("region_ids",), ("model_position", 24), ("local_models",),
+                                 ("region_ids",), ("model_position", 24), ("bridge_footprint", 24)])
+
+    def test_the_3dmr_stage_comes_before_items(self):
+        _, _, stages = self.build()
+        names = list(stages)
+        self.assertIn("3dmr", names)
+        self.assertLess(names.index("3dmr"), names.index("items"), names)
+        self.assertLess(names.index("fuel"), names.index("3dmr"), names)

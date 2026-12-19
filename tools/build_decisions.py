@@ -123,6 +123,19 @@ def resolve(spec, km):
 
 
 # --- planning (worker processes) -----------------------------------------------------------------------------------
+def _recording_store(orig_store, rec, roadz):
+    """PlanCache.store, each plan it persisted that may be shared also noted in rec (what it takes past persist is
+    passed through)."""
+    def store(self, key, plans, keeps, covers, opens, decks=None, persist=False, **kwargs):
+        ok = orig_store(self, key, plans, keeps, covers, opens, decks, persist=persist, **kwargs)
+        if ok and persist and not roadz.hk_cell(key) and not roadz.tlm_tags(key):
+            rec.write(json.dumps({"plans": [int(k) for k in key], "sig": self.signature, "path": self._path(key),
+                                  "versions": self.persist[1][2] if self.persist else None}, sort_keys=True) + "\n")
+            rec.flush()
+        return ok
+    return store
+
+
 def _worker(args):
     cache, cells, out_jsonl, wid = args
     import logging
@@ -136,18 +149,10 @@ def _worker(args):
     import roadz
     earthd.raise_open_files()
     # (a terrain block process's settings: roads, grading, measured widths, surface, airports, sea, gas stations)
-    bw.init(cache, False, True, True, True, True, None, logging.WARNING, True, True, 0, None, True)
+    bw.init(cache, False, True, True, True, True, None, logging.WARNING, bw.AIRPORTS_POINTER, True, 0, None, True)
     rec = open(out_jsonl, "a")
     orig_store = plancache.PlanCache.store
     orig_facts = roads._facts_store
-
-    def store(self, key, plans, keeps, covers, opens, decks=None, persist=False):
-        ok = orig_store(self, key, plans, keeps, covers, opens, decks, persist=persist)
-        if ok and persist and not roadz.hk_cell(key) and not roadz.tlm_tags(key):
-            rec.write(json.dumps({"plans": [int(k) for k in key], "sig": self.signature, "path": self._path(key),
-                                  "versions": self.persist[1][2] if self.persist else None}, sort_keys=True) + "\n")
-            rec.flush()
-        return ok
 
     def facts(feats, kind, extra, data):
         orig_facts(feats, kind, extra, data)
@@ -160,7 +165,7 @@ def _worker(args):
         rec.write(json.dumps({"facts": kind, "layer": cid[1], "extra": extra, "cell": cid[0], "versions": cid[2],
                               "data": json.dumps(data)}) + "\n")
         rec.flush()
-    plancache.PlanCache.store = store
+    plancache.PlanCache.store = _recording_store(orig_store, rec, roadz)
     roads._facts_store = facts
     lat0, lon0 = cells[0][3], cells[0][4]
     md = bw._s.md
@@ -246,7 +251,7 @@ def _ways_worker(args):
     import earthd
     import mapcells
     earthd.raise_open_files()
-    bw.init(cache, False, True, True, True, True, None, logging.WARNING, True, True, 0, None, True)
+    bw.init(cache, False, True, True, True, True, None, logging.WARNING, bw.AIRPORTS_POINTER, True, 0, None, True)
     md = bw._s.md
     start = wait_weekly(md)
     if start is None:
@@ -503,6 +508,11 @@ def main():
     fast.require(decisions.NATIVE, "decision archives")
     seed = read_seed(a.key)
     os.makedirs(a.cache, exist_ok=True)
+    # (this process prunes the map-data mirror its workers write: tq1660 design 2; the workers only signal)
+    import mapdata
+    start_pruner = getattr(mapdata, "start_pruner", None)   # (a --tree/--server-dir checkout may predate it)
+    if start_pruner is not None:
+        start_pruner(a.cache)
     # (what earthd's main process does before its workers start, where it changes plans: the airports' runways
     # graded from its copy of OurAirports; the DEM packs' release from the switch file)
     import airports

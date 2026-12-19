@@ -135,6 +135,7 @@ _ENV_IGNORED = frozenset({
     "BNGE_BLOCKCACHE", "BNGE_BLOCKCACHE_MB", "BNGE_PLAN_RUN", "BNGE_ROADZ_SESSION", "BNGE_TRACEMALLOC", "BNGE_SAMPLE",
     "BNGE_STACK_DUMP_S", "BNGE_NETLOG", "BNGE_NETSTATE", "BNGE_DEM_STATS", "BNGE_FACTS_LOG", "BNGE_FARTRACE",
     "BNGE_SERVER_CORES", "BNGE_SERVER_CORE_CLASS", "BNGE_BUDGET", "BNGE_SHED_MB", "BNGE_DUCKDB_THREADS", "BNGE_DEM_MEM_TILES",
+    "BNGE_MAPDATA_MB",
     "BNGE_DEM_MIRROR_MB", "BNGE_DEM_MIRROR_ZSTD", "BNGE_PEERS", "BNGE_SHARE_PORT", "BNGE_SHARE_WAIT_S",
     "BNGE_SHARE_PREFETCH_M", "BNGE_SHARE_BPS", "BNGE_NET_MBPS", "BNGE_NET_LATENCY_MS", "BNGE_CDN_BASE",
     "BNGE_CDN_SWITCH", "BNGE_ROAD_TILE_TIMEOUT", "BNGE_SWITCH_MS", "BNGE_CATCHUP_LEND", "BNGE_VIEW_PENALTY",
@@ -143,6 +144,8 @@ _ENV_IGNORED = frozenset({
     "BNGE_CDAE_PLAIN", "BNGE_BAKE_FETCH", "BNGE_PRECACHE_LIDAR_WAIT", "BNGE_MCP_URL",
     # (the bridge-ahead lane's kill switch, deckspans.LANE_ON: only which road tile starts first, Codex r304 P1)
     "BNGE_BRIDGE_LANE",
+    # (where the lock and claim files are: xproc.local_locks, the switch and its decision for the workers)
+    "BNGE_LOCKS_LOCAL", "BNGE_XPROC_LOCAL", "BNGE_XPROC_ROOT",
     # (the run's snapshot of Mapterhorn's binding and file list: which copy of the files on disk, keyed as those are)
     "BNGE_MT_START_BINDINGS", "BNGE_MT_START_LIST",
     # (a run's shared memory names and paths, set by earthd for its workers; memory budgets and process scheduling)
@@ -162,7 +165,20 @@ _ENV_IGNORED = frozenset({
     "BNGE_SIM_BUMP",        # (revisit.SIM_BUMP: in the code id, and an older generation's blocks must still be found)
     "BNGE_BLOCK_NOTE_LOG",
     "BNGE_STALE_ANY_SWITCHES",
+    # (tq384 stage 0's opt-in job trace and its run id: records only, jobtrace.py; through BNGE_SERVER_ENV too, env_key)
+    "BNGE_JOBTRACE", "BNGE_JOBTRACE_RUN",
+    # (tq408's opt-in short-retry climb, roads.SHORT_CLIMB: when a short road tile is built again, never what; through
+    # BNGE_SERVER_ENV too, env_key)
+    "BNGE_SHORT_CLIMB",
+    # (tq334's session answer ledger, demledger.ENV: "port:secret", new each start and only with a token, whose keys
+    # are per start already; which process answers a read, never what is kept, and the secret stays out of keys and
+    # note names)
+    "BNGE_DEM_LEDGER_KEY",
 })
+# Scheduling-only names keyed as unset inside BNGE_SERVER_ENV as well (the launcher's server-only variables)
+_SERVER_ENV_ROUTE = frozenset({"BNGE_SHORT_CLIMB", "BNGE_MAPDATA_MB",
+                                # (xproc: where lock files go, never what is made; earthd sets the last two itself)
+                                "BNGE_LOCKS_LOCAL", "BNGE_XPROC_LOCAL", "BNGE_XPROC_ROOT"})
 
 _code = []
 _lock = threading.Lock()
@@ -201,7 +217,21 @@ def warm():
 
 
 def env_key():
-    return tuple(sorted((k, v) for k, v in os.environ.items() if k.startswith("BNGE_") and k not in _ENV_IGNORED))
+    # (BNGE_SERVER_ENV keys as its whitespace-split items without the job trace's, joined by one space, empty as unset:
+    # tracing on through the launcher's server-only variables keys as off, jobtrace.strip_server_env. Codex r366 P1 #2,
+    # r384 P1 #1)
+    import jobtrace
+    out = []
+    for k, v in os.environ.items():
+        if k.startswith("BNGE_") and k not in _ENV_IGNORED:
+            if k == "BNGE_SERVER_ENV":
+                v = jobtrace.strip_server_env(v)
+                if v is not None:
+                    v = " ".join(t for t in v.split() if t.partition("=")[0].upper() not in _SERVER_ENV_ROUTE) or None
+                if v is None:
+                    continue
+            out.append((k, v))
+    return tuple(sorted(out))
 
 
 def settings(grading, md, widths, surface, sea, airports, lids):
